@@ -1,0 +1,7 @@
+[env]
+# Building the Opus voice codec needs CMake. Visual Studio brings one but does not put it on PATH.
+CMAKE = "C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin/cmake.exe"
+
+# Comes with Rust and links much faster than Microsoft's linker.
+[target.x86_64-pc-windows-msvc]
+linker = "rust-lld"

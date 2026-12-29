@@ -1,0 +1,610 @@
+//! Local copy of chats and messages. The Signal session lives in a separate database.
+use rusqlite::{Connection, OptionalExtension, Result, params};
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{Mutex, MutexGuard};
+
+pub const WAITING: &str = "Waiting for this message. Open WhatsApp on your phone.";
+
+pub const FAILED: i64 = -1;
+pub const PENDING: i64 = 0;
+pub const SENT: i64 = 1;
+pub const DELIVERED: i64 = 2;
+pub const READ: i64 = 3;
+/// A missed call, listed among the messages but unknown to the server as one.
+pub const CALL: i64 = 9;
+/// Deleted for everyone. Only a note about that is left.
+pub const DELETED: i64 = 10;
+/// Deleted for this account. The empty row stays, so that a late copy cannot bring the message back.
+const HIDDEN: i64 = 11;
+
+#[derive(Clone, Default)]
+pub struct Msg {
+    pub id: String,
+    pub sender: String,
+    pub sender_name: String,
+    pub from_me: bool,
+    pub ts: i64,
+    pub text: String,
+    pub status: i64,
+    /// The encoded message, kept when it is more than plain text.
+    pub media: Option<Vec<u8>>,
+    pub reactions: Vec<Reaction>,
+}
+
+#[derive(Clone)]
+pub struct Reaction {
+    pub emoji: String,
+    pub name: String,
+    pub from_me: bool,
+}
+
+/// Who asks to delete a message for everyone.
+pub enum Revoker<'a> {
+    Me,
+    /// The author, which has to be checked.
+    Person(&'a str),
+    /// The server only lets admins send these.
+    Admin,
+}
+
+pub struct Chat {
+    pub jid: String,
+    pub name: String,
+    pub ts: i64,
+    pub unread: i64,
+    pub preview: String,
+    /// Delivery status of the newest message, when it is ours.
+    pub status: Option<i64>,
+}
+
+pub struct Unread {
+    pub wire: String,
+    /// (sender, message id)
+    pub ids: Vec<(String, String)>,
+}
+
+pub struct Store(Mutex<Connection>);
+
+pub fn is_group(jid: &str) -> bool {
+    jid.ends_with("@g.us")
+}
+
+/// Direct chats and groups only: status posts and channels have no place in the UI yet.
+pub fn is_chat(jid: &str) -> bool {
+    is_group(jid) || jid.ends_with("@s.whatsapp.net") || jid.ends_with("@lid")
+}
+
+pub fn fallback_name(jid: &str) -> String {
+    match jid.split_once('@') {
+        Some((user, "s.whatsapp.net")) => format!("+{user}"),
+        Some((_, "g.us")) => "Group".into(),
+        _ => "Unknown contact".into(),
+    }
+}
+
+/// WhatsApp addresses one person by phone number or by an opaque "LID".
+/// Chats are keyed by phone number as soon as the pairing of the two is known.
+fn canonical(c: &Connection, jid: &str) -> Result<String> {
+    Ok(c.query_row("SELECT pn FROM lids WHERE lid=?1", [jid], |r| r.get(0)).optional()?.unwrap_or_else(|| jid.to_owned()))
+}
+
+/// Writes that belong in one transaction.
+pub struct Tx<'a>(rusqlite::Transaction<'a>);
+
+impl Tx<'_> {
+    pub fn link(&self, lid: &str, pn: &str) -> Result<()> {
+        if !lid.ends_with("@lid") || !pn.ends_with("@s.whatsapp.net") {
+            return Ok(());
+        }
+        let c = &self.0;
+        let changed = c.execute("INSERT INTO lids VALUES (?1,?2) ON CONFLICT(lid) DO UPDATE SET pn=excluded.pn WHERE pn<>excluded.pn", [lid, pn])?;
+        if changed == 0 {
+            return Ok(());
+        }
+        c.execute("UPDATE OR IGNORE messages SET chat=?2 WHERE chat=?1", [lid, pn])?;
+        c.execute("DELETE FROM messages WHERE chat=?1", [lid])?;
+        for column in ["chat", "sender"] {
+            c.execute(&format!("UPDATE OR REPLACE reactions SET {column}=?2 WHERE {column}=?1"), [lid, pn])?;
+        }
+        c.execute(
+            "INSERT INTO chats SELECT ?2,wire,name,ts,unread FROM chats WHERE jid=?1
+             ON CONFLICT(jid) DO UPDATE SET ts=max(ts,excluded.ts), unread=unread+excluded.unread, wire=excluded.wire",
+            [lid, pn],
+        )?;
+        c.execute("DELETE FROM chats WHERE jid=?1", [lid])?;
+        c.execute(
+            "INSERT INTO names SELECT ?2,saved,push FROM names WHERE jid=?1
+             ON CONFLICT(jid) DO UPDATE SET saved=coalesce(saved,excluded.saved), push=coalesce(push,excluded.push)",
+            [lid, pn],
+        )?;
+        c.execute("DELETE FROM names WHERE jid=?1", [lid])?;
+        Ok(())
+    }
+
+    pub fn touch_chat(&self, wire: &str, name: Option<&str>, ts: i64, unread: i64) -> Result<()> {
+        self.0.execute(
+            "INSERT INTO chats VALUES (?1,?2,?3,?4,?5) ON CONFLICT(jid) DO UPDATE SET
+             wire=excluded.wire, name=coalesce(excluded.name,name), ts=max(ts,excluded.ts), unread=unread+excluded.unread",
+            params![canonical(&self.0, wire)?, wire, name.filter(|n| !n.is_empty()), ts, unread],
+        )?;
+        Ok(())
+    }
+
+    /// Returns whether the message is new, so that a redelivery is not counted twice.
+    pub fn add_message(&self, wire: &str, m: &Msg) -> Result<bool> {
+        let n = self.0.execute(
+            "INSERT INTO messages(chat,id,sender,from_me,ts,text,status,media) VALUES (?1,?2,?3,?4,?5,?6,?7,?9)
+             ON CONFLICT(chat,id) DO UPDATE SET text=excluded.text, media=excluded.media WHERE text=?8 AND excluded.text<>?8",
+            params![canonical(&self.0, wire)?, m.id, m.sender, m.from_me, m.ts, m.text, m.status, WAITING, m.media],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// `sender` is empty for this account. An empty emoji takes the reaction back.
+    pub fn react(&self, chat: &str, id: &str, sender: &str, emoji: &str, ts: i64) -> Result<()> {
+        self.0.execute(
+            "INSERT INTO reactions VALUES (?1,?2,?3,?4,?5) ON CONFLICT(chat,id,sender) DO UPDATE SET
+             emoji=excluded.emoji, ts=excluded.ts WHERE excluded.ts>=ts",
+            params![canonical(&self.0, chat)?, id, canonical(&self.0, sender)?, emoji, ts],
+        )?;
+        Ok(())
+    }
+
+    /// Deletes a message for everyone, if `by` has the right to.
+    pub fn revoke(&self, chat: &str, id: &str, by: Revoker) -> Result<()> {
+        let c = &self.0;
+        let chat = canonical(c, chat)?;
+        let author: Option<(bool, String)> =
+            c.query_row("SELECT from_me,sender FROM messages WHERE chat=?1 AND id=?2 AND status<9", [&chat, id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+        let Some((from_me, sender)) = author else { return Ok(()) };
+        let (allowed, note) = match by {
+            Revoker::Me => (from_me, "You deleted this message"),
+            Revoker::Person(who) => (!from_me && (!is_group(&chat) || canonical(c, who)? == canonical(c, &sender)?), "This message was deleted"),
+            Revoker::Admin => (is_group(&chat), "An admin deleted this message"),
+        };
+        if allowed {
+            c.execute("UPDATE messages SET text=?3, status=?4, media=NULL WHERE chat=?1 AND id=?2", params![chat, id, note, DELETED])?;
+            c.execute("DELETE FROM reactions WHERE chat=?1 AND id=?2", [&chat, id])?;
+        }
+        Ok(())
+    }
+
+    /// Deletes a message for this account only.
+    pub fn hide(&self, chat: &str, id: &str) -> Result<()> {
+        let chat = canonical(&self.0, chat)?;
+        self.0.execute(
+            "INSERT INTO messages(chat,id,sender,from_me,ts,text,status) VALUES (?1,?2,'',0,0,'',?3)
+             ON CONFLICT(chat,id) DO UPDATE SET text='', media=NULL, status=excluded.status",
+            params![chat, id, HIDDEN],
+        )?;
+        self.0.execute("DELETE FROM reactions WHERE chat=?1 AND id=?2", [&chat, id])?;
+        Ok(())
+    }
+
+    pub fn push_name(&self, jid: &str, name: &str) -> Result<()> {
+        if !name.is_empty() {
+            self.0.execute(
+                "INSERT INTO names VALUES (?1,NULL,?2) ON CONFLICT(jid) DO UPDATE SET push=excluded.push",
+                [canonical(&self.0, jid)?.as_str(), name],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn saved_name(&self, jid: &str, name: &str) -> Result<()> {
+        if !name.is_empty() {
+            self.0.execute(
+                "INSERT INTO names VALUES (?1,?2,NULL) ON CONFLICT(jid) DO UPDATE SET saved=excluded.saved",
+                [canonical(&self.0, jid)?.as_str(), name],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Group subjects refresh known chats and list groups that have no messages here yet.
+    pub fn group_name(&self, jid: &str, name: &str) -> Result<()> {
+        self.touch_chat(jid, Some(name), 0, 0)
+    }
+}
+
+impl Store {
+    pub fn open(path: &Path) -> Result<Self> {
+        let c = Connection::open(path)?;
+        c.busy_timeout(std::time::Duration::from_secs(10))?;
+        c.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE IF NOT EXISTS chats(jid TEXT PRIMARY KEY, wire TEXT NOT NULL, name TEXT, ts INTEGER NOT NULL, unread INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS messages(chat TEXT NOT NULL, id TEXT NOT NULL, sender TEXT NOT NULL, from_me INTEGER NOT NULL,
+                 ts INTEGER NOT NULL, text TEXT NOT NULL, status INTEGER NOT NULL, PRIMARY KEY(chat,id));
+             CREATE INDEX IF NOT EXISTS messages_by_time ON messages(chat,ts);
+             CREATE TABLE IF NOT EXISTS names(jid TEXT PRIMARY KEY, saved TEXT, push TEXT);
+             CREATE TABLE IF NOT EXISTS lids(lid TEXT PRIMARY KEY, pn TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS account(jid TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS reactions(chat TEXT NOT NULL, id TEXT NOT NULL, sender TEXT NOT NULL, emoji TEXT NOT NULL,
+                 ts INTEGER NOT NULL, PRIMARY KEY(chat,id,sender));",
+        )?;
+        // Databases made before media support lack this column.
+        if c.prepare("SELECT media FROM messages").is_err() {
+            c.execute_batch("ALTER TABLE messages ADD COLUMN media BLOB")?;
+        }
+        Ok(Self(Mutex::new(c)))
+    }
+
+    fn db(&self) -> MutexGuard<'_, Connection> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn write<T>(&self, f: impl FnOnce(&Tx) -> Result<T>) -> Result<T> {
+        let mut db = self.db();
+        let tx = Tx(db.transaction()?);
+        let out = f(&tx)?;
+        tx.0.commit()?;
+        Ok(out)
+    }
+
+    /// Another account's chats must never show up under this one. Returns whether they were erased.
+    pub fn use_account(&self, jid: &str) -> Result<bool> {
+        self.write(|tx| {
+            let old: Option<String> = tx.0.query_row("SELECT jid FROM account", [], |r| r.get(0)).optional()?;
+            let switched = old.as_deref() != Some(jid);
+            if switched {
+                tx.0.execute_batch(
+                    "DELETE FROM chats; DELETE FROM messages; DELETE FROM names; DELETE FROM lids; DELETE FROM reactions; DELETE FROM account;",
+                )?;
+                tx.0.execute("INSERT INTO account VALUES (?1)", [jid])?;
+            }
+            Ok(switched)
+        })
+    }
+
+    pub fn canonical(&self, jid: &str) -> Result<String> {
+        canonical(&self.db(), jid)
+    }
+
+    /// Messages still pending when the app last closed never got an answer from the server.
+    pub fn fail_pending(&self) -> Result<()> {
+        self.db().execute("UPDATE messages SET status=?1 WHERE from_me=1 AND status=?2", [FAILED, PENDING])?;
+        Ok(())
+    }
+
+    pub fn set_status(&self, chat: &str, id: &str, status: i64) -> Result<()> {
+        self.db().execute(
+            "UPDATE messages SET status=?3 WHERE chat=?1 AND id=?2 AND from_me=1 AND status<?4",
+            // A late failure or retry must not hide a delivery receipt.
+            params![chat, id, status, if status == PENDING { SENT } else { status.max(SENT) }],
+        )?;
+        Ok(())
+    }
+
+    /// The address the server uses for a chat, which can differ from its key here.
+    pub fn wire(&self, chat: &str) -> Result<String> {
+        Ok(self.db().query_row("SELECT wire FROM chats WHERE jid=?1", [chat], |r| r.get(0)).optional()?.unwrap_or_else(|| chat.to_owned()))
+    }
+
+    /// Whether the people in this group go by LID, judging by the newest message of someone else.
+    pub fn uses_lids(&self, chat: &str) -> Result<bool> {
+        let sender = self
+            .db()
+            .query_row("SELECT sender FROM messages WHERE chat=?1 AND from_me=0 AND sender<>'' ORDER BY ts DESC LIMIT 1", [chat], |r| r.get::<_, String>(0));
+        Ok(sender.optional()?.is_some_and(|s| s.ends_with("@lid")))
+    }
+
+    /// Whether this side wrote a message. `None` when it is not here.
+    pub fn is_own(&self, chat: &str, id: &str) -> Result<Option<bool>> {
+        self.db().query_row("SELECT from_me FROM messages WHERE chat=?1 AND id=?2", [chat, id], |r| r.get(0)).optional()
+    }
+
+    /// How many messages back one is, counting itself.
+    pub fn depth(&self, chat: &str, id: &str) -> Result<Option<usize>> {
+        let back: i64 = self.db().query_row(
+            "SELECT count(*) FROM messages WHERE chat=?1 AND status<>11 AND ts>=(SELECT ts FROM messages WHERE chat=?1 AND id=?2 AND status<>11)",
+            [chat, id],
+            |r| r.get(0),
+        )?;
+        Ok((back > 0).then_some(back as usize))
+    }
+
+    /// Whether any message still carries this file, given its hash.
+    pub fn uses_file(&self, hash: &[u8]) -> Result<bool> {
+        self.db().query_row("SELECT EXISTS(SELECT 1 FROM messages WHERE media IS NOT NULL AND instr(media,?1)>0)", [hash], |r| r.get(0))
+    }
+
+    pub fn set_media(&self, chat: &str, id: &str, media: &[u8]) -> Result<()> {
+        self.db().execute("UPDATE messages SET media=?3 WHERE chat=?1 AND id=?2", params![chat, id, media])?;
+        Ok(())
+    }
+
+    // shortcut: in groups the first member's receipt sets the ticks, needs per-member rows for "read by all".
+    pub fn receipt(&self, chat: &str, ids: &[String], status: i64) -> Result<()> {
+        let chat = canonical(&self.db(), chat)?;
+        ids.iter().try_for_each(|id| self.set_status(&chat, id, status))
+    }
+
+    pub fn clear_unread(&self, chat: &str) -> Result<()> {
+        let db = self.db();
+        db.execute("UPDATE chats SET unread=0 WHERE jid=?1", [canonical(&db, chat)?])?;
+        Ok(())
+    }
+
+    pub fn take_unread(&self, chat: &str) -> Result<Option<Unread>> {
+        let db = self.db();
+        let row: Option<(String, i64)> =
+            db.query_row("SELECT wire,unread FROM chats WHERE jid=?1 AND unread>0", [chat], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+        let Some((wire, unread)) = row else { return Ok(None) };
+        let ids = db
+            .prepare("SELECT sender,id FROM messages WHERE chat=?1 AND from_me=0 AND status NOT IN (9,11) ORDER BY ts DESC, rowid DESC LIMIT ?2")?
+            .query_map(params![chat, unread], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_>>()?;
+        db.execute("UPDATE chats SET unread=0 WHERE jid=?1", [chat])?;
+        Ok(Some(Unread { wire, ids }))
+    }
+
+    /// How a person is called: as saved, else as they call themselves, else by number.
+    pub fn name(&self, jid: &str) -> Result<String> {
+        let db = self.db();
+        let jid = canonical(&db, jid)?;
+        let name: Option<Option<String>> = db.query_row("SELECT coalesce(saved,push) FROM names WHERE jid=?1", [&jid], |r| r.get(0)).optional()?;
+        Ok(name.flatten().unwrap_or_else(|| fallback_name(&jid)))
+    }
+
+    /// Existing chats, newest first, then saved contacts without a chat when searching.
+    pub fn chats(&self, search: &str) -> Result<Vec<Chat>> {
+        let db = self.db();
+        let mut chats: Vec<Chat> = db
+            .prepare(
+                "SELECT c.jid, coalesce(n.saved,c.name,n.push), c.ts, c.unread, coalesce(substr(m.text,1,120),''),
+                   iif(m.from_me AND m.status<9,m.status,NULL), iif(m.from_me,NULL,coalesce(s.saved,s.push))
+                 FROM chats c LEFT JOIN names n ON n.jid=c.jid
+                 LEFT JOIN messages m ON m.rowid=(SELECT rowid FROM messages WHERE chat=c.jid AND status<>11 ORDER BY ts DESC, rowid DESC LIMIT 1)
+                 LEFT JOIN lids l ON l.lid=m.sender LEFT JOIN names s ON s.jid=coalesce(l.pn,m.sender)
+                 UNION ALL
+                 SELECT n.jid, n.saved, 0, 0, '', NULL, NULL FROM names n
+                 WHERE ?1<>'' AND n.saved IS NOT NULL AND n.jid NOT IN (SELECT jid FROM chats)
+                 ORDER BY 3 DESC, 2",
+            )?
+            .query_map([search], |r| {
+                let jid: String = r.get(0)?;
+                let text: String = r.get(4)?;
+                let sender: Option<String> = r.get(6)?;
+                Ok(Chat {
+                    name: r.get::<_, Option<String>>(1)?.unwrap_or_else(|| fallback_name(&jid)),
+                    ts: r.get(2)?,
+                    unread: r.get(3)?,
+                    preview: match sender {
+                        Some(sender) if is_group(&jid) => format!("{sender}: {text}"),
+                        _ => text,
+                    },
+                    status: r.get(5)?,
+                    jid,
+                })
+            })?
+            .collect::<Result<_>>()?;
+        let needle = search.to_lowercase();
+        chats.retain(|c| c.name.to_lowercase().contains(&needle) || c.jid.starts_with(needle.trim_start_matches('+')));
+        Ok(chats)
+    }
+
+    /// The newest `limit` messages containing `find`, oldest first.
+    pub fn messages(&self, chat: &str, limit: usize, find: &str) -> Result<Vec<Msg>> {
+        let db = self.db();
+        let mut msgs: Vec<Msg> = db
+            .prepare(
+                "SELECT m.id, m.sender, coalesce(n.saved,n.push), m.from_me, m.ts, m.text, m.status, coalesce(l.pn,m.sender), m.media
+                 FROM messages m LEFT JOIN lids l ON l.lid=m.sender LEFT JOIN names n ON n.jid=coalesce(l.pn,m.sender)
+                 WHERE m.chat=?1 AND m.status<>11 AND (?3='' OR instr(lower(m.text),lower(?3))>0) ORDER BY m.ts DESC, m.rowid DESC LIMIT ?2",
+            )?
+            .query_map(params![chat, limit as i64, find], |r| {
+                let who: String = r.get(7)?;
+                Ok(Msg {
+                    id: r.get(0)?,
+                    sender: r.get(1)?,
+                    sender_name: r.get::<_, Option<String>>(2)?.unwrap_or_else(|| fallback_name(&who)),
+                    from_me: r.get(3)?,
+                    ts: r.get(4)?,
+                    text: r.get(5)?,
+                    status: r.get(6)?,
+                    media: r.get(8)?,
+                    reactions: vec![],
+                })
+            })?
+            .collect::<Result<_>>()?;
+        msgs.reverse();
+        let Some(oldest) = msgs.first().map(|m| m.ts) else { return Ok(msgs) };
+        let mut reactions: HashMap<String, Vec<Reaction>> = HashMap::new();
+        let mut query = db.prepare(
+            "SELECT r.id, r.emoji, r.sender, coalesce(n.saved,n.push) FROM messages m JOIN reactions r ON r.chat=m.chat AND r.id=m.id
+             LEFT JOIN names n ON n.jid=r.sender WHERE m.chat=?1 AND m.ts>=?2 AND r.emoji<>'' ORDER BY r.ts",
+        )?;
+        let mut rows = query.query(params![chat, oldest])?;
+        while let Some(r) = rows.next()? {
+            let sender: String = r.get(2)?;
+            let from_me = sender.is_empty();
+            let name = if from_me { "You".into() } else { r.get::<_, Option<String>>(3)?.unwrap_or_else(|| fallback_name(&sender)) };
+            reactions.entry(r.get(0)?).or_default().push(Reaction { emoji: r.get(1)?, name, from_me });
+        }
+        for m in &mut msgs {
+            m.reactions = reactions.remove(&m.id).unwrap_or_default();
+        }
+        Ok(msgs)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LID: &str = "999@lid";
+    const PN: &str = "15550001111@s.whatsapp.net";
+
+    fn msg(id: &str, from_me: bool, ts: i64, text: &str) -> Msg {
+        Msg { id: id.into(), sender: LID.into(), sender_name: String::new(), from_me, ts, text: text.into(), status: PENDING, ..Default::default() }
+    }
+
+    fn store() -> Store {
+        Store::open(Path::new(":memory:")).unwrap()
+    }
+
+    #[test]
+    fn lid_and_phone_chats_merge() {
+        let s = store();
+        s.write(|tx| {
+            for (chat, id, ts) in [(LID, "a", 1), (PN, "b", 2), (LID, "b", 2)] {
+                tx.add_message(chat, &msg(id, false, ts, id))?;
+                tx.touch_chat(chat, None, ts, 1)?;
+            }
+            tx.push_name(LID, "Ana")?;
+            tx.link(LID, PN)?;
+            // Anything still addressed to the LID now lands in the merged chat.
+            tx.add_message(LID, &msg("c", false, 3, "c"))
+        })
+        .unwrap();
+        let chats = s.chats("").unwrap();
+        assert_eq!((chats.len(), chats[0].jid.as_str(), chats[0].name.as_str()), (1, PN, "Ana"));
+        let msgs = s.messages(PN, 10, "").unwrap();
+        assert_eq!(msgs.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["a", "b", "c"]);
+        assert_eq!(msgs[0].sender_name, "Ana");
+    }
+
+    #[test]
+    fn redelivery_is_ignored_but_fills_a_placeholder() {
+        let s = store();
+        let add = |id, text| s.write(|tx| tx.add_message(PN, &msg(id, false, 1, text))).unwrap();
+        assert!(add("x", "hello"));
+        assert!(!add("x", "overwritten"));
+        assert!(add("y", WAITING));
+        assert!(!add("y", WAITING));
+        assert!(add("y", "recovered"));
+        let texts: Vec<_> = s.messages(PN, 10, "").unwrap().into_iter().map(|m| m.text).collect();
+        assert_eq!(texts, ["hello", "recovered"]);
+    }
+
+    #[test]
+    fn status_only_moves_forward_except_retry() {
+        let s = store();
+        s.write(|tx| tx.add_message(PN, &msg("m", true, 1, "hi"))).unwrap();
+        let status = || s.messages(PN, 1, "").unwrap()[0].status;
+        for (set, want) in [(FAILED, FAILED), (PENDING, PENDING), (READ, READ), (SENT, READ), (DELIVERED, READ), (FAILED, READ), (PENDING, READ)] {
+            s.set_status(PN, "m", set).unwrap();
+            assert_eq!(status(), want, "after setting {set}");
+        }
+    }
+
+    #[test]
+    fn reactions_replace_each_other_and_follow_a_merge() {
+        let s = store();
+        s.write(|tx| {
+            tx.add_message(LID, &msg("m", false, 1, "hi"))?;
+            for (sender, emoji, ts) in [(LID, "👍", 5), ("", "🎉", 5), (LID, "❤️", 6), (LID, "too late", 4)] {
+                tx.react(LID, "m", sender, emoji, ts)?;
+            }
+            tx.push_name(LID, "Ana")?;
+            tx.link(LID, PN)
+        })
+        .unwrap();
+        let seen = || -> Vec<_> { s.messages(PN, 1, "").unwrap()[0].reactions.iter().map(|r| (r.emoji.clone(), r.name.clone())).collect() };
+        assert_eq!(seen(), [("🎉".into(), "You".into()), ("❤️".into(), "Ana".into())]);
+        s.write(|tx| tx.react(PN, "m", "", "", 7)).unwrap();
+        assert_eq!(seen(), [("❤️".into(), "Ana".into())]);
+    }
+
+    #[test]
+    fn only_the_author_or_an_admin_deletes_for_everyone() {
+        let s = store();
+        let (group, other) = ("1@g.us", "15550002222@s.whatsapp.net");
+        s.write(|tx| {
+            tx.link(LID, PN)?;
+            for id in ["a", "b", "c"] {
+                tx.add_message(group, &Msg { media: Some(vec![7; 32]), ..msg(id, false, 1, id) })?;
+            }
+            tx.add_message(group, &msg("mine", true, 1, "mine"))?;
+            tx.revoke(group, "a", Revoker::Person(other))?;
+            tx.revoke(group, "a", Revoker::Me)?;
+            tx.revoke(group, "mine", Revoker::Person(PN))?;
+            tx.revoke(group, "b", Revoker::Person(PN))?; // the same person as LID
+            tx.revoke(group, "c", Revoker::Admin)?;
+            tx.add_message(PN, &msg("dm", true, 1, "dm"))?;
+            tx.revoke(PN, "dm", Revoker::Admin)
+        })
+        .unwrap();
+        let texts: Vec<_> = s.messages(group, 9, "").unwrap().into_iter().map(|m| m.text).collect();
+        assert_eq!(texts, ["a", "This message was deleted", "An admin deleted this message", "mine"]);
+        assert_eq!(s.messages(PN, 9, "").unwrap()[0].text, "dm");
+        // A receipt must not turn the note back into a message, and a file in use must stay.
+        s.write(|tx| tx.revoke(group, "mine", Revoker::Me)).unwrap();
+        s.set_status(group, "mine", READ).unwrap();
+        assert_eq!(s.messages(group, 9, "").unwrap()[3].status, DELETED);
+        assert!(s.uses_file(&[7; 32]).unwrap());
+        s.write(|tx| tx.hide(group, "a")).unwrap();
+        assert!(!s.uses_file(&[7; 32]).unwrap());
+    }
+
+    #[test]
+    fn a_message_deleted_here_stays_away() {
+        let s = store();
+        s.write(|tx| {
+            tx.add_message(PN, &msg("old", false, 1, "old"))?;
+            tx.add_message(PN, &msg("new", false, 2, "new"))?;
+            tx.touch_chat(PN, None, 2, 2)?;
+            tx.hide(PN, "new")?;
+            tx.hide(PN, "not here yet")?;
+            tx.add_message(PN, &msg("new", false, 2, "again"))?;
+            tx.add_message(PN, &msg("not here yet", false, 3, "late"))
+        })
+        .unwrap();
+        assert_eq!(s.messages(PN, 9, "").unwrap().len(), 1);
+        assert_eq!(s.chats("").unwrap()[0].preview, "old");
+        assert_eq!((s.depth(PN, "old").unwrap(), s.depth(PN, "new").unwrap()), (Some(1), None));
+    }
+
+    #[test]
+    fn unread_and_account_switch() {
+        let s = store();
+        s.use_account("me").unwrap();
+        s.write(|tx| {
+            tx.add_message(PN, &msg("old", false, 1, "old"))?;
+            tx.add_message(PN, &msg("new", false, 2, "new"))?;
+            tx.add_message(PN, &Msg { status: CALL, ..msg("call", false, 3, "Missed call") })?;
+            tx.touch_chat(PN, None, 3, 1)
+        })
+        .unwrap();
+        // The server knows no message with a call's id.
+        assert_eq!(s.take_unread(PN).unwrap().unwrap().ids, [(LID.to_string(), "new".to_string())]);
+        assert!(s.take_unread(PN).unwrap().is_none());
+        s.use_account("me").unwrap();
+        assert_eq!(s.chats("").unwrap().len(), 1);
+        s.use_account("someone else").unwrap();
+        assert!(s.chats("").unwrap().is_empty());
+    }
+
+    #[test]
+    fn search_finds_contacts_without_a_chat() {
+        let s = store();
+        s.write(|tx| tx.saved_name(PN, "Zoë")).unwrap();
+        assert!(s.chats("").unwrap().is_empty());
+        assert_eq!(s.chats("zoë").unwrap().len(), 1);
+        assert_eq!(s.chats("+1555").unwrap().len(), 1);
+        assert!(s.chats("bob").unwrap().is_empty());
+    }
+
+    #[test]
+    fn preview_names_the_sender_and_find_filters() {
+        let s = store();
+        let group = "1@g.us";
+        s.write(|tx| {
+            tx.push_name(LID, "Ana")?;
+            tx.link(LID, PN)?;
+            tx.add_message(group, &msg("1", false, 1, "Lunch?"))?;
+            tx.touch_chat(group, Some("Team"), 1, 0)
+        })
+        .unwrap();
+        let chat = &s.chats("").unwrap()[0];
+        assert_eq!((chat.preview.as_str(), chat.status), ("Ana: Lunch?", None));
+        assert_eq!([LID, PN, "1555@s.whatsapp.net"].map(|jid| s.name(jid).unwrap()), ["Ana", "Ana", "+1555"]);
+        s.write(|tx| tx.add_message(group, &msg("2", true, 2, "Yes"))).unwrap();
+        let chat = &s.chats("").unwrap()[0];
+        assert_eq!((chat.preview.as_str(), chat.status), ("Yes", Some(PENDING)));
+        assert_eq!(s.messages(group, 10, "LUNCH").unwrap().len(), 1);
+        assert_eq!(s.messages(group, 10, "100%").unwrap().len(), 0);
+    }
+}

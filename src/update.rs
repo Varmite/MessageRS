@@ -157,11 +157,10 @@ fn read(release: &Value, own: &str) -> Result<Option<Release>, Error> {
 }
 
 fn fetch(url: &str, release: &Release, to: &Path, progress: impl Fn(u64)) -> Result<(), Error> {
-    let response = UreqHttpClient::new().execute_streaming(HttpRequest::get(url).with_header("User-Agent", "MessageRS"))?;
-    if response.status_code != 200 {
-        return Err(format!("GitHub answered {}", response.status_code).into());
-    }
-    save(response.body, release, to, progress)
+    // GitHub forwards downloads to another address, which the library's own client refuses to follow.
+    let agent = ureq::Agent::config_builder().tls_config(UreqHttpClient::tls_config_builder().build()).build().new_agent();
+    let response = agent.get(url).header("User-Agent", "MessageRS").call()?;
+    save(response.into_body().into_reader(), release, to, progress)
 }
 
 /// Fails unless exactly the published file arrived.

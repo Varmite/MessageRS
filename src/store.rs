@@ -22,6 +22,8 @@ const HIDDEN: i64 = 11;
 pub struct Msg {
     pub id: String,
     pub sender: String,
+    /// The sender as their own chat and photo are filed, which can differ from `sender`.
+    pub person: String,
     pub sender_name: String,
     pub from_me: bool,
     pub ts: i64,
@@ -428,6 +430,7 @@ impl Store {
                     id: r.get(0)?,
                     sender: r.get(1)?,
                     sender_name: r.get::<_, Option<String>>(2)?.unwrap_or_else(|| fallback_name(&who)),
+                    person: who,
                     from_me: r.get(3)?,
                     ts: r.get(4)?,
                     text: r.get(5)?,
@@ -471,6 +474,15 @@ mod tests {
 
     fn store() -> Store {
         Store::open(Path::new(":memory:")).unwrap()
+    }
+
+    #[test]
+    fn a_senders_photo_is_found_by_phone_number() {
+        let s = store();
+        s.write(|tx| tx.add_message("1@g.us", &msg("a", false, 1, "hi"))).unwrap();
+        assert_eq!(s.messages("1@g.us", 9, "").unwrap()[0].person, LID);
+        s.write(|tx| tx.link(LID, PN)).unwrap();
+        assert_eq!(s.messages("1@g.us", 9, "").unwrap()[0].person, PN);
     }
 
     #[test]

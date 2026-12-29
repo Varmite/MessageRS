@@ -574,6 +574,8 @@ impl App {
         let mut clicked = None;
         egui::ScrollArea::vertical().id_salt(jid).auto_shrink(false).stick_to_bottom(true).show(ui, |ui| {
             const GAP: f32 = 6.0;
+            /// How large the photos beside messages in groups are.
+            const PHOTO: f32 = 32.0;
             ui.spacing_mut().item_spacing.y = GAP;
             ui.add_space(16.0);
             if self.rows.len() == self.limit {
@@ -621,13 +623,31 @@ impl App {
                     player: self.player.as_ref().filter(|(id, _)| *id == m.id).map(|(_, p)| p),
                     selected: (!self.selected.is_empty()).then(|| self.selected.contains(&m.id)),
                 };
-                if let Some(click) = bubble(ui, row, &time, show_sender, &view) {
+                let selecting = view.selected.is_some();
+                // Everyone's messages line up, whether or not a photo is beside them.
+                let mut place = ui.available_rect_before_wrap();
+                place.min.x += if store::is_group(jid) && !m.from_me { PHOTO + 8.0 } else { 0.0 };
+                let left = egui::UiBuilder::new().max_rect(place).layout(Layout::top_down(Align::Min));
+                if let Some(click) = ui.scope_builder(left, |ui| bubble(ui, row, &time, show_sender, &view)).inner {
                     clicked = Some((i, click));
+                }
+                if show_sender {
+                    let photo = egui::Rect::from_min_size(pos2(place.left() - PHOTO - 8.0, place.top()), Vec2::splat(PHOTO));
+                    avatar(ui, photo.center(), PHOTO / 2.0, &m.sender_name, &m.person, self.photo(&m.person));
+                    let person = ui.interact(photo, ui.scope_id().with((&m.id, "photo")), if selecting { Sense::hover() } else { Sense::click() });
+                    person.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, !selecting, format!("View profile of {}", m.sender_name)));
+                    if person.has_focus() {
+                        ui.painter().circle_stroke(photo.center(), PHOTO / 2.0 + 2.0, egui::Stroke::new(1.5, c().accent));
+                    }
+                    if person.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("View profile").clicked() {
+                        clicked = Some((i, Click::Sender));
+                    }
                 }
                 let together = album(&self.rows, i);
                 if together.len() > 1 && together.end == i + 1 {
                     let side = if m.from_me { Align::Max } else { Align::Min };
-                    ui.with_layout(Layout::top_down(side), |ui| {
+                    let left = egui::UiBuilder::new().max_rect(egui::Rect::everything_right_of(place.left()).intersect(ui.available_rect_before_wrap()));
+                    ui.scope_builder(left.layout(Layout::top_down(side)), |ui| {
                         if ui.button(RichText::new(format!("{}  Save all {}", icons::DOWNLOAD_SIMPLE, together.len())).size(12.5)).clicked() {
                             clicked = Some((i, Click::SaveAll(together)));
                         }

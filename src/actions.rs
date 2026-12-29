@@ -1,4 +1,5 @@
 //! What can be done with messages: reacting, answering, forwarding, saving, selecting and deleting.
+use crate::ffmpeg;
 use crate::store::{self, Chat, Msg};
 use crate::theme::c;
 use crate::update::{self, State};
@@ -22,9 +23,16 @@ pub struct Menu {
 }
 
 pub enum Dialog {
+    /// Offers to install FFmpeg.
+    Ffmpeg,
     Settings,
     Delete(Vec<String>),
-    Forward { ids: Vec<String>, search: String, chats: Vec<Chat>, chosen: Vec<String> },
+    Forward {
+        ids: Vec<String>,
+        search: String,
+        chats: Vec<Chat>,
+        chosen: Vec<String>,
+    },
 }
 
 /// Whether the server has the message, so that others can refer to it.
@@ -183,6 +191,31 @@ impl App {
         let modal = egui::Modal::new(egui::Id::unique("dialog")).frame(card().inner_margin(22));
         let (mut result, mut close) = (None, false);
         let shown = modal.show(ui.ctx(), |ui| match &mut dialog {
+            Dialog::Ffmpeg => {
+                ui.set_width(330.0);
+                let state = self.ffmpeg.state();
+                let done = state == ffmpeg::State::Installed;
+                ui.label(RichText::new(if done { "FFmpeg is installed" } else { "Install FFmpeg" }).font(bold(18.0)));
+                ui.add_space(6.0);
+                let note = if done {
+                    "Videos, voice notes and your camera are ready to use."
+                } else {
+                    "MessageRS needs this free program for videos, voice notes and your camera. The download is about 120 MB."
+                };
+                ui.label(RichText::new(note).color(c().muted));
+                ui.add_space(16.0);
+                if !done {
+                    self.install_ffmpeg(ui, &state);
+                }
+                ui.vertical_centered(|ui| {
+                    let label = match state {
+                        ffmpeg::State::Installed => "Done",
+                        ffmpeg::State::Installing => "Continue in background",
+                        _ => "Not now",
+                    };
+                    close = ui.add(egui::Button::new(label).min_size(vec2(ui.available_width(), 38.0))).clicked();
+                });
+            }
             Dialog::Settings => {
                 ui.set_width(330.0);
                 ui.label(RichText::new("Settings").font(bold(18.0)));
@@ -197,6 +230,13 @@ impl App {
                 };
                 ui.label(RichText::new(note).size(13.0).color(color));
                 ui.add_space(16.0);
+                let ffmpeg = self.ffmpeg.state();
+                if ffmpeg != ffmpeg::State::Installed {
+                    ui.label(RichText::new("Videos, voice notes and your camera need FFmpeg.").size(13.0).color(c().muted));
+                    ui.add_space(6.0);
+                    self.install_ffmpeg(ui, &ffmpeg);
+                    ui.add_space(12.0);
+                }
                 ui.vertical_centered(|ui| {
                     let wide = vec2(ui.available_width(), 38.0);
                     if let State::Newer(version) = &state {
@@ -283,7 +323,34 @@ impl App {
             self.selected.clear();
         } else if !close && !shown.should_close() {
             self.dialog = Some(dialog);
+        } else if matches!(dialog, Dialog::Ffmpeg)
+            && let Err(e) = std::fs::write(&self.offered, "")
+        {
+            eprintln!("could not note that FFmpeg was offered: {e}");
         }
+    }
+
+    /// The install button, or how the installation is going.
+    fn install_ffmpeg(&self, ui: &mut egui::Ui, state: &ffmpeg::State) {
+        if let ffmpeg::State::Failed(e) = state {
+            ui.label(RichText::new(e).size(13.0).color(c().error));
+            ui.add_space(8.0);
+        }
+        if *state == ffmpeg::State::Installing {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Installing. This can take a few minutes.");
+            });
+            ui.add_space(8.0);
+            return;
+        }
+        let label = if *state == ffmpeg::State::Missing { "Install FFmpeg" } else { "Try again" };
+        let button = egui::Button::new(RichText::new(label).color(c().on_fill)).fill(c().fill);
+        ui.vertical_centered(|ui| {
+            if ui.add(button.min_size(vec2(ui.available_width(), 38.0))).clicked() {
+                self.ffmpeg.install();
+            }
+        });
     }
 }
 

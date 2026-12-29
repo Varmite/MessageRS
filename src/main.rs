@@ -4,6 +4,7 @@ mod actions;
 mod av;
 mod call;
 mod call_view;
+mod ffmpeg;
 mod media;
 mod player;
 mod store;
@@ -83,6 +84,9 @@ struct App {
     notice: Option<(String, Instant)>,
     reloaded: Instant,
     updates: update::Updates,
+    ffmpeg: ffmpeg::Ffmpeg,
+    /// Exists once the offer to install FFmpeg was closed.
+    offered: std::path::PathBuf,
     drafts: HashMap<String, String>,
     /// Files waiting to be sent, by chat.
     attached: HashMap<String, Vec<viewer::Attachment>>,
@@ -126,6 +130,9 @@ impl App {
         style(&cc.egui_ctx);
         let wa = Wa::start(dir.clone(), cc.egui_ctx.clone())?;
         let updates = update::Updates::new(wa.runtime(), cc.egui_ctx.clone());
+        let ffmpeg = ffmpeg::Ffmpeg::new(cc.egui_ctx.clone());
+        let offered = dir.join("ffmpeg-offered");
+        let offer = ffmpeg.state() == ffmpeg::State::Missing && !offered.exists();
         Ok(Self {
             textures: Textures::new(cc.egui_ctx.clone(), wa.runtime()),
             wa,
@@ -143,7 +150,7 @@ impl App {
             answering: None,
             selected: vec![],
             menu: None,
-            dialog: None,
+            dialog: offer.then_some(actions::Dialog::Ffmpeg),
             viewer: None,
             player: None,
             scrub: None,
@@ -154,6 +161,8 @@ impl App {
             notice: None,
             reloaded: Instant::now(),
             updates,
+            ffmpeg,
+            offered,
             drafts: HashMap::new(),
             attached: HashMap::new(),
             picked: mpsc::channel(),
@@ -707,6 +716,9 @@ impl eframe::App for App {
                 && !matches!(status, Status::Online | Status::Syncing | Status::Offline))
         {
             egui::CentralPanel::default().frame(egui::Frame::new().fill(c().bg).inner_margin(24)).show(ui, |ui| self.link_screen(ui, &status));
+            if matches!(self.dialog, Some(actions::Dialog::Ffmpeg)) {
+                self.dialogs(ui);
+            }
             return;
         }
         self.drop_files(ui);

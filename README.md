@@ -18,11 +18,7 @@ This is an early version. Some features have only been tested with sample data.
 
 Download `MessageRS-Setup.exe` from the [latest release](https://github.com/Varmite/MessageRS/releases/latest). It is not signed, so Windows may show a warning.
 
-Sending and playing videos, voice notes and the camera need [FFmpeg](https://ffmpeg.org):
-
-```powershell
-winget install Gyan.FFmpeg
-```
+Sending and playing videos, voice notes and the camera need [FFmpeg](https://ffmpeg.org). MessageRS offers to install it on first launch, and later in Settings.
 
 The app also needs the [Visual C++ Redistributable](https://aka.ms/vs/17/release/vc_redist.x64.exe), which most PCs already have.
 

@@ -145,7 +145,7 @@ pub fn poster(video: &Path) -> PathBuf {
 }
 
 pub fn tool(name: &str) -> Command {
-    let mut command = Command::new(name);
+    let mut command = Command::new(crate::ffmpeg::find(name).unwrap_or_else(|| name.into()));
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -156,7 +156,7 @@ pub fn tool(name: &str) -> Command {
 }
 
 pub fn missing(e: std::io::Error) -> Error {
-    if e.kind() == std::io::ErrorKind::NotFound { "This needs FFmpeg. Install it with: winget install Gyan.FFmpeg".into() } else { e.into() }
+    if e.kind() == std::io::ErrorKind::NotFound { "This needs FFmpeg. You can install it in Settings.".into() } else { e.into() }
 }
 
 /// Reads one local file only: a playlist must not make FFmpeg open other addresses.

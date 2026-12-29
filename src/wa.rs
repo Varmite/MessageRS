@@ -989,8 +989,12 @@ impl Wa {
         self.jobs.lock().unwrap().retain(|j| j.id != id);
     }
 
+    pub fn media_dir(&self) -> PathBuf {
+        self.dir.join("media")
+    }
+
     pub fn media_path(&self, media: &Media) -> PathBuf {
-        self.dir.join("media").join(&media.file)
+        self.media_dir().join(&media.file)
     }
 
     pub fn fetch_state(&self, media: &Media) -> Option<Fetch> {

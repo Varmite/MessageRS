@@ -4,6 +4,7 @@ use crate::player::{Info, Player, Source};
 use crate::theme::c;
 use crate::{App, album, bold, card, cover, icon_button, icons, round_button, tabs};
 use eframe::egui::{self, Align, Align2, Color32, FontId, Key, Layout, Margin, Rect, RichText, Sense, Stroke, StrokeKind, TextureHandle, Vec2, pos2, vec2};
+use std::borrow::Cow;
 use std::path::PathBuf;
 
 /// Around a picture in full, in both modes, so that its own colors stand out.
@@ -25,6 +26,39 @@ impl Attachment {
     pub fn new(path: PathBuf, ctx: &egui::Context) -> Option<Self> {
         let video = media::is_video(&path);
         (video || media::has_ext(&path, media::IMAGES)).then(|| Self { info: video.then(|| Info::of(&path, ctx)), path, trim: None })
+    }
+
+    fn name(&self) -> Cow<'_, str> {
+        let name = self.path.file_name().unwrap_or_default().to_string_lossy();
+        if name.starts_with(media::PASTED) { "Pasted picture".into() } else { name }
+    }
+}
+
+/// Notices Ctrl+V when files were copied: egui keeps that press to itself, so only the release arrives.
+#[derive(Default)]
+pub struct PasteKeys {
+    /// Ctrl was held and no other key has used it since.
+    ctrl: bool,
+    /// This press of V was a letter, or pasted something already.
+    taken: bool,
+}
+
+impl PasteKeys {
+    fn files_wanted(&mut self, events: &[egui::Event]) -> bool {
+        let mut wanted = false;
+        for event in events {
+            match event {
+                egui::Event::ModifiersChanged(now) if now.any() => *self = Self { ctrl: now.command_only(), taken: self.taken && !now.command_only() },
+                egui::Event::Key { key: Key::V, pressed: false, modifiers, .. } => {
+                    wanted |= !self.taken && (self.ctrl || modifiers.command_only());
+                    *self = Self::default();
+                }
+                egui::Event::Key { key: Key::V, .. } | egui::Event::Paste(_) | egui::Event::PasteImage(_) => *self = Self { ctrl: false, taken: true },
+                egui::Event::Key { pressed: true, .. } | egui::Event::Copy | egui::Event::Cut => self.ctrl = false,
+                _ => {}
+            }
+        }
+        wanted
     }
 }
 
@@ -270,7 +304,7 @@ impl App {
                     let note = if self.hd { "Best quality, larger files" } else { "Smaller files, sent faster" };
                     ui.label(RichText::new(note).size(12.5).color(c().muted));
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        let name = files[self.shown].path.file_name().unwrap_or_default().to_string_lossy();
+                        let name = files[self.shown].name();
                         ui.add(egui::Label::new(RichText::new(name).font(bold(15.0))).truncate());
                     });
                 });
@@ -281,7 +315,7 @@ impl App {
                 ui.horizontal(|ui| {
                     for (i, file) in files.iter().enumerate() {
                         let (rect, response) = ui.allocate_exact_size(Vec2::splat(58.0), Sense::click());
-                        let name = file.path.file_name().unwrap_or_default().to_string_lossy();
+                        let name = file.name();
                         response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, i == self.shown, &name));
                         ui.painter().rect_filled(rect, 8.0, c().raised);
                         if let Some(texture) = self.textures.file(&file.path) {
@@ -393,6 +427,31 @@ impl App {
         }
     }
 
+    /// Pictures and files pasted with Ctrl+V. Text goes to the text box by itself.
+    pub fn paste_files(&mut self, ctx: &egui::Context) {
+        let keys = &mut self.paste_keys;
+        let (pictures, files) = ctx.input(|i| {
+            let picture = |e: &egui::Event| if let egui::Event::PasteImage(picture) = e { Some(picture.clone()) } else { None };
+            (i.events.iter().filter_map(picture).collect::<Vec<_>>(), keys.files_wanted(&i.events))
+        });
+        let Some(open) = self.open.clone() else { return };
+        let mut paths = vec![];
+        for picture in pictures {
+            match media::save_pasted(&picture, &self.wa.media_dir()) {
+                Ok(path) => paths.push(path),
+                Err(e) => self.error = Some(format!("Could not paste the picture: {e}")),
+            }
+        }
+        if files {
+            // An error means that no files were copied.
+            paths.extend(arboard::Clipboard::new().and_then(|mut c| c.get().file_list()).unwrap_or_default());
+        }
+        if !paths.is_empty() {
+            self.close_viewer();
+            self.attach(ctx, &open, paths);
+        }
+    }
+
     pub fn attach(&mut self, ctx: &egui::Context, chat: &str, paths: Vec<PathBuf>) {
         let count = paths.len();
         let files: Vec<_> = paths.into_iter().filter_map(|path| Attachment::new(path, ctx)).collect();
@@ -473,6 +532,23 @@ fn free_name(stem: &str, ext: &str, taken: impl Fn(&str) -> bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ctrl_v_is_noticed_only_when_nothing_was_pasted() {
+        use egui::{Event, Modifiers};
+        let v = |pressed, modifiers| Event::Key { key: Key::V, physical_key: None, pressed, repeat: false, modifiers };
+        let (ctrl, none) = (Modifiers::CTRL | Modifiers::COMMAND, Modifiers::NONE);
+        let wanted = |events: &[Event]| PasteKeys::default().files_wanted(events);
+        assert!(wanted(&[Event::ModifiersChanged(ctrl), v(false, ctrl)]));
+        assert!(wanted(&[Event::ModifiersChanged(ctrl), Event::ModifiersChanged(none), v(false, none)]), "Ctrl let go first");
+        assert!(!wanted(&[v(true, none), v(false, none)]), "the letter");
+        assert!(!wanted(&[Event::ModifiersChanged(ctrl), Event::Paste("hi".into()), v(false, ctrl)]), "text");
+        assert!(!wanted(&[Event::ModifiersChanged(ctrl), Event::Copy, Event::ModifiersChanged(none), v(false, none)]), "Windows+V after a copy");
+        let lost = [Event::Paste("hi".into()), Event::ModifiersChanged(none), Event::ModifiersChanged(ctrl), v(false, ctrl)];
+        assert!(wanted(&lost), "the last release went to another window");
+        let mut keys = PasteKeys::default();
+        assert!(keys.files_wanted(&[Event::ModifiersChanged(ctrl), v(false, ctrl)]) && keys.files_wanted(&[v(false, ctrl)]), "twice with Ctrl held");
+    }
 
     #[test]
     fn saving_never_replaces_a_file() {

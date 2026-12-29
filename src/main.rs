@@ -100,6 +100,7 @@ struct App {
     attached: HashMap<String, Vec<viewer::Attachment>>,
     /// Answers of the file dialog, which runs on its own thread.
     picked: (mpsc::Sender<Picked>, mpsc::Receiver<Picked>),
+    paste_keys: viewer::PasteKeys,
     textures: Textures,
     stage: call_view::Stage,
     qr: Option<(String, egui::TextureHandle)>,
@@ -179,6 +180,7 @@ impl App {
             drafts: HashMap::new(),
             attached: HashMap::new(),
             picked: mpsc::channel(),
+            paste_keys: Default::default(),
             qr: None,
             focus_composer: false,
             find: None,
@@ -804,6 +806,7 @@ impl eframe::App for App {
             self.select(jid);
         }
         self.drop_files(ui);
+        self.paste_files(ui.ctx());
         self.dialogs(ui);
         self.notice(ui);
         if self.wa.call().is_some_and(|call| matches!(call.phase, call::Phase::Incoming)) {

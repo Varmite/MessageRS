@@ -315,6 +315,19 @@ fn partial(folder: &Path, ext: &str) -> PathBuf {
     folder.join(format!("partial-{:?}.{ext}", std::thread::current().id()).replace(['(', ')'], ""))
 }
 
+/// How the files of pasted pictures start.
+pub const PASTED: &str = "partial-pasted-";
+
+/// Keeps a pasted picture until it is sent. Cleared at the next start, like every partial file.
+pub fn save_pasted(picture: &egui::ColorImage, folder: &Path) -> Result<PathBuf, Error> {
+    let stamp = std::time::UNIX_EPOCH.elapsed()?.as_nanos();
+    let path = folder.join(format!("{PASTED}{stamp}.png"));
+    let bytes: Vec<u8> = picture.pixels().iter().flat_map(|p| p.to_srgba_unmultiplied()).collect();
+    let [width, height] = picture.resolution().map(|side| side as u32);
+    image::save_buffer(&path, &bytes, width, height, image::ColorType::Rgba8)?;
+    Ok(path)
+}
+
 /// The 64 loudness values WhatsApp draws a voice note with.
 fn waveform(samples: &[i16]) -> Vec<u8> {
     let loud: Vec<f64> = (0..64)
@@ -589,6 +602,16 @@ mod tests {
                 assert_eq!(decode(&bytes).unwrap().to_rgb8()[(5, 5)].0, [255, 255, 255]);
             }
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_pasted_picture_can_be_sent() {
+        let dir = folder("pasted");
+        let picture = egui::ColorImage::filled([300, 200], egui::Color32::from_rgb(200, 40, 40));
+        let path = save_pasted(&picture, &dir).unwrap();
+        let media = Media::of(&prepare(&path, SD, "", &dir.join("out"), &|_| true).unwrap()).unwrap();
+        assert_eq!((media.kind, media.size), (Kind::Image, [300, 200]));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

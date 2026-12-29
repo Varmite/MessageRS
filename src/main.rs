@@ -73,6 +73,8 @@ struct App {
     selected: Vec<String>,
     menu: Option<actions::Menu>,
     dialog: Option<actions::Dialog>,
+    /// The size of the window to open with next time, and whether it is maximized.
+    window: ([f32; 2], bool),
     /// Whether the chat of the open profile is muted.
     muted: bool,
     /// The photo or video shown in full.
@@ -123,18 +125,19 @@ fn card() -> egui::Frame {
     egui::Frame::new().fill(c().panel).stroke(egui::Stroke::new(1.0, c().line)).corner_radius(16).shadow(shadow)
 }
 
+fn data_dir() -> Option<PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).or_else(|| Some(std::env::home_dir()?.join(".local/share")));
+    Some(base?.join("MessageRS"))
+}
+
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Result<Self, Error> {
-        let dir = std::env::var_os("LOCALAPPDATA")
-            .map(std::path::PathBuf::from)
-            .or_else(|| Some(std::env::home_dir()?.join(".local/share")))
-            .ok_or("No folder for app data")?
-            .join("MessageRS");
+        let dir = data_dir().ok_or("No folder for app data")?;
         std::fs::create_dir_all(&dir)?;
         let lock = std::fs::File::create(dir.join("lock"))?;
         lock.try_lock().map_err(|_| "MessageRS is already running")?;
         style(&cc.egui_ctx);
-        settings::open(&dir, &cc.egui_ctx);
+        settings::get().apply(&cc.egui_ctx);
         notify::register(&dir);
         let wa = Wa::start(dir.clone(), cc.egui_ctx.clone())?;
         let updates = update::Updates::new(wa.runtime(), cc.egui_ctx.clone(), &dir);
@@ -160,6 +163,7 @@ impl App {
             menu: None,
             dialog: offer.then_some(actions::Dialog::Ffmpeg),
             muted: false,
+            window: (settings::get().window, settings::get().maximized),
             viewer: None,
             player: None,
             scrub: None,
@@ -273,6 +277,21 @@ impl App {
             } else {
                 ctx.request_repaint_after(TYPING_PAUSE);
             }
+        }
+    }
+
+    fn note_window(&mut self, ctx: &egui::Context) {
+        let (size, maximized, minimized) = ctx.input(|i| {
+            let window = i.viewport();
+            (window.inner_rect.map(|r| r.size()), window.maximized == Some(true), window.minimized == Some(true))
+        });
+        if minimized {
+            return;
+        }
+        self.window.1 = maximized;
+        if let Some(size) = size.filter(|size| !maximized && size.min_elem() > 0.0) {
+            // The window opens before the zoom applies.
+            self.window.0 = (size * ctx.zoom_factor()).into();
         }
     }
 
@@ -728,6 +747,7 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
         theme::follow(ui.ctx());
+        self.note_window(ui.ctx());
         let status = self.wa.status();
         let revision = self.wa.revision();
         if self.seen != revision && self.seen != 0 && self.reloaded.elapsed() < CALM {
@@ -810,7 +830,8 @@ impl eframe::App for App {
         }
     }
 
-    fn on_exit(&mut self) {
+    fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        settings::save(|s| (s.window, s.maximized) = self.window);
         self.wa.shutdown();
     }
 }
@@ -833,8 +854,11 @@ fn style(ctx: &egui::Context) {
     let family = fonts.families.entry(egui::FontFamily::Proportional).or_default();
     // Windows' own color emoji, ahead of egui's monochrome set. Without it that set still works.
     let windir = std::env::var_os("WINDIR").unwrap_or("C:\\Windows".into());
-    if let Ok(font) = std::fs::read(std::path::Path::new(&windir).join("Fonts/seguiemj.ttf")) {
-        fonts.font_data.insert("emoji".into(), Arc::new(egui::FontData::from_owned(font)));
+    let font = std::fs::File::open(std::path::Path::new(&windir).join("Fonts/seguiemj.ttf"));
+    // SAFETY: Windows keeps its fonts open itself, and only replaces them while restarting.
+    if let Ok(font) = font.and_then(|file| unsafe { memmap2::Mmap::map(&file) }) {
+        // Shared with Windows rather than copied, and needed for as long as the app runs.
+        fonts.font_data.insert("emoji".into(), Arc::new(egui::FontData::from_static(Box::leak(Box::new(font)))));
         family.insert(0, "emoji".into());
     }
     // Our copies of Inter leave out its emoji and private-use characters, which would replace the color emoji and the icons.
@@ -1539,14 +1563,70 @@ fn bubble(ui: &mut egui::Ui, row: &Row, time: &str, show_sender: bool, view: &Vi
     clicked
 }
 
-fn main() -> eframe::Result {
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Drawing {
+    /// DirectX 12 on a graphics card.
+    Modern,
+    /// OpenGL, for cards too old for that.
+    Old,
+    /// DirectX 12 without a card, such as in a virtual machine. Slow, but always there.
+    Software,
+}
+
+/// The defaults suit games: they load every graphics system there is and reserve about 200 MB.
+fn graphics(drawing: Drawing) -> eframe::WgpuConfiguration {
+    use eframe::wgpu::{self, DeviceType};
+    let mut options = eframe::WgpuConfiguration::default();
+    if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_setup {
+        if cfg!(windows) {
+            setup.instance_descriptor.backends = wgpu::Backends::from_env().unwrap_or(wgpu::Backends::DX12);
+        }
+        let usual = setup.device_descriptor.clone();
+        setup.device_descriptor = Arc::new(move |adapter| wgpu::DeviceDescriptor { memory_hints: wgpu::MemoryHints::MemoryUsage, ..usual(adapter) });
+        if drawing == Drawing::Modern {
+            setup.native_adapter_selector = Some(Arc::new(|cards, surface| {
+                let rank = |card: &&wgpu::Adapter| match card.get_info().device_type {
+                    DeviceType::DiscreteGpu => 0,
+                    DeviceType::IntegratedGpu => 1,
+                    _ => 2,
+                };
+                let fits = |card: &&wgpu::Adapter| card.get_info().device_type != DeviceType::Cpu && surface.is_none_or(|s| card.is_surface_supported(s));
+                cards.iter().filter(fits).min_by_key(rank).cloned().ok_or_else(|| "no graphics card for this".into())
+            }));
+        }
+    }
+    options
+}
+
+fn run(drawing: Drawing) -> eframe::Result {
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).expect("the bundled icon is valid");
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+    let settings = settings::get();
+    let viewport = egui::ViewportBuilder::default().with_inner_size(settings.window).with_maximized(settings.maximized);
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([1100.0, 740.0]).with_min_inner_size([720.0, 480.0]).with_icon(icon),
+        viewport: viewport.with_min_inner_size([720.0, 480.0]).with_icon(icon),
+        renderer: if drawing == Drawing::Old { eframe::Renderer::Glow } else { eframe::Renderer::Wgpu },
+        wgpu_options: graphics(drawing),
         ..Default::default()
     };
-    eframe::run_native("MessageRS", options, Box::new(|cc| Ok(Box::new(App::new(cc)?))))?;
+    eframe::run_native("MessageRS", options, Box::new(|cc| Ok(Box::new(App::new(cc)?))))
+}
+
+fn main() -> eframe::Result {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+    if let Some(dir) = data_dir() {
+        settings::open(&dir);
+    }
+    let mut result = Ok(());
+    for drawing in [Drawing::Modern, Drawing::Old, Drawing::Software] {
+        result = run(drawing);
+        match &result {
+            // These come before the app itself starts, so the next way can be tried.
+            Err(eframe::Error::Wgpu(e)) => eprintln!("cannot draw with {drawing:?}: {e}"),
+            Err(eframe::Error::Glutin(_) | eframe::Error::NoGlutinConfigs(..) | eframe::Error::OpenGL(_)) => eprintln!("cannot draw with OpenGL"),
+            _ => break,
+        }
+    }
+    result?;
     update::finish();
     Ok(())
 }

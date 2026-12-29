@@ -1451,6 +1451,7 @@ dependencies = [
  "egui-winit",
  "egui_glow",
  "egui_system_font_provider",
+ "glow",
  "glutin",
  "glutin-winit",
  "image",
@@ -2949,7 +2950,7 @@ dependencies = [
 
 [[package]]
 name = "messagers"
-version = "1.1.1"
+version = "1.1.2"
 dependencies = [
  "cpal",
  "eframe",
@@ -2958,6 +2959,7 @@ dependencies = [
  "env_logger",
  "image",
  "jiff",
+ "memmap2",
  "openh264",
  "qrcode",
  "rfd",

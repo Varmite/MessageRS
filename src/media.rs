@@ -417,8 +417,8 @@ pub struct Textures {
 }
 
 impl Textures {
-    /// Enough to go back and forth between chats without loading anything twice.
-    const KEEP: usize = 250;
+    /// Bytes of pictures to keep, enough to go back and forth between chats without loading anything twice.
+    const KEEP: usize = 64 << 20;
 
     pub fn new(ctx: egui::Context, rt: tokio::runtime::Handle) -> Self {
         Self { map: Arc::default(), ctx, rt }
@@ -433,6 +433,8 @@ impl Textures {
             return known.clone();
         }
         map.insert(key.to_owned(), (None, now));
+        // Old graphics cards have a low limit.
+        let side = side.min(self.ctx.input(|i| i.max_texture_side) as u32);
         let (this, key) = (self.clone(), key.to_owned());
         self.rt.spawn_blocking(move || {
             let Ok(image) = read() else { return };
@@ -473,13 +475,28 @@ impl Textures {
     /// Drops what was not drawn for the longest time.
     pub fn tidy(&self) {
         let mut map = self.map.lock().unwrap();
-        if map.len() > Self::KEEP {
-            let mut used: Vec<u64> = map.values().map(|(_, used)| *used).collect();
-            used.sort_unstable();
-            let oldest = used[used.len() - Self::KEEP * 3 / 4];
+        let sizes = map.values().map(|(picture, used)| (*used, picture.as_ref().map_or(0, |p| p.byte_size())));
+        // What is on screen stays, however large.
+        if let Some(oldest) = oldest_kept(sizes.collect(), Self::KEEP) {
+            let oldest = oldest.min(self.ctx.cumulative_frame_nr().saturating_sub(1));
             map.retain(|_, (_, used)| *used >= oldest);
         }
     }
+}
+
+/// When more than `most` bytes are in use, since when a picture must have been used to stay. `pictures` are (last use, bytes).
+fn oldest_kept(mut pictures: Vec<(u64, usize)>, most: usize) -> Option<u64> {
+    if pictures.iter().map(|(_, bytes)| bytes).sum::<usize>() <= most {
+        return None;
+    }
+    pictures.sort_unstable_by(|a, b| b.cmp(a));
+    let mut total = 0;
+    // Some room to spare, so that this does not happen again with the next picture.
+    let first_out = pictures.into_iter().find(|(_, bytes)| {
+        total += bytes;
+        total > most / 4 * 3
+    });
+    first_out.map(|(used, _)| used + 1)
 }
 
 #[cfg(test)]
@@ -488,6 +505,13 @@ mod tests {
 
     const SD: Format = Format { hd: false, trim: None };
     const HD: Format = Format { hd: true, trim: None };
+
+    #[test]
+    fn the_pictures_used_last_stay() {
+        assert_eq!(oldest_kept(vec![(1, 40), (2, 60)], 100), None);
+        assert_eq!(oldest_kept(vec![(3, 40), (1, 40), (2, 30)], 100), Some(2));
+        assert_eq!(oldest_kept(vec![(5, 500)], 100), Some(6));
+    }
 
     fn folder(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("messagers-test-{}-{name}", std::process::id()));

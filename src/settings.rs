@@ -31,11 +31,24 @@ pub struct Settings {
     pub message: String,
     pub ring: String,
     pub end: String,
+    /// Width and height of the window when it is not maximized.
+    pub window: [f32; 2],
+    pub maximized: bool,
 }
 
 impl Settings {
-    const DEFAULT: Self =
-        Self { mode: Mode::System, accent: 0, zoom: 100, notify: true, preview: true, message: String::new(), ring: String::new(), end: String::new() };
+    const DEFAULT: Self = Self {
+        mode: Mode::System,
+        accent: 0,
+        zoom: 100,
+        notify: true,
+        preview: true,
+        message: String::new(),
+        ring: String::new(),
+        end: String::new(),
+        window: [1100.0, 740.0],
+        maximized: false,
+    };
 
     fn new() -> Self {
         let [message, ring, end] = [Slot::Message, Slot::Ring, Slot::End].map(|slot| slot.default());
@@ -59,6 +72,8 @@ impl Settings {
             message: text("message", new.message),
             ring: text("ring", new.ring),
             end: text("end", new.end),
+            window: [0, 1].map(|i| json["window"][i].as_f64().filter(|side| (100.0..=20_000.0).contains(side)).map_or(new.window[i], |side| side as f32)),
+            maximized: json["maximized"].as_bool().unwrap_or(false),
         }
     }
 
@@ -71,6 +86,7 @@ impl Settings {
         json!({
             "mode": mode, "accent": theme::ACCENTS[self.accent], "zoom": self.zoom, "notify": self.notify, "preview": self.preview,
             "message": self.message, "ring": self.ring, "end": self.end,
+            "window": self.window, "maximized": self.maximized,
         })
     }
 
@@ -82,7 +98,7 @@ impl Settings {
         }
     }
 
-    fn apply(&self, ctx: &egui::Context) {
+    pub fn apply(&self, ctx: &egui::Context) {
         theme::set_accent(self.accent);
         theme::install(ctx);
         ctx.set_theme(match self.mode {
@@ -103,18 +119,20 @@ pub fn get() -> Settings {
 }
 
 /// Reads the settings from `dir`, where changes are saved too.
-pub fn open(dir: &Path, ctx: &egui::Context) {
+pub fn open(dir: &Path) {
     let path = dir.join("settings.json");
     let json = std::fs::read(&path).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
-    let settings = Settings::read(&json);
-    settings.apply(ctx);
-    *CURRENT.write().unwrap() = (settings, Some(path));
+    *CURRENT.write().unwrap() = (Settings::read(&json), Some(path));
 }
 
 fn change(ctx: &egui::Context, f: impl FnOnce(&mut Settings)) {
+    save(f);
+    get().apply(ctx);
+}
+
+pub fn save(f: impl FnOnce(&mut Settings)) {
     let mut current = CURRENT.write().unwrap();
     f(&mut current.0);
-    current.0.apply(ctx);
     if let Some(path) = &current.1
         && let Err(e) = std::fs::write(path, current.0.json().to_string())
     {
@@ -327,10 +345,11 @@ mod tests {
     #[test]
     fn settings_survive_a_restart_and_damage() {
         let mut changed = Settings::new();
+        (changed.window, changed.maximized) = ([1500.5, 900.0], true);
         (changed.mode, changed.accent, changed.zoom, changed.preview) = (Mode::Light, 2, 125, false);
         *changed.sound(Slot::Ring) = String::new();
         assert_eq!(Settings::read(&changed.json()), changed);
-        for bad in [Value::Null, json!([1]), json!({ "accent": "plaid", "zoom": 9000, "mode": 3, "ring": 4 })] {
+        for bad in [Value::Null, json!([1]), json!({ "accent": "plaid", "zoom": 9000, "mode": 3, "ring": 4, "window": [-5, "x"] })] {
             assert_eq!(Settings::read(&bad), Settings::new());
         }
     }

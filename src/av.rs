@@ -31,9 +31,9 @@ const WIDTH: usize = 640;
 const HEIGHT: usize = 360;
 
 /// Keeps a sound stream on a thread of its own until dropped.
-struct Hold(#[allow(dead_code)] mpsc::Sender<()>);
+pub struct Hold(#[allow(dead_code)] mpsc::Sender<()>);
 
-fn hold(open: impl FnOnce() -> Result<cpal::Stream, Error> + Send + 'static) -> Result<Hold, Error> {
+pub fn hold(open: impl FnOnce() -> Result<cpal::Stream, Error> + Send + 'static) -> Result<Hold, Error> {
     let (opened, result) = mpsc::channel();
     let (keep, dropped) = mpsc::channel::<()>();
     std::thread::spawn(move || match open() {
@@ -171,12 +171,8 @@ impl Mic {
 #[repr(u8)]
 pub enum Tone {
     None,
-    /// Someone is calling.
-    Ring,
     /// The other phone is ringing.
     Waiting,
-    /// The call is over. Plays once.
-    End,
 }
 
 /// One sample of the tone, `t` samples after it began.
@@ -185,16 +181,7 @@ fn tone(kind: u8, t: u64) -> f32 {
     let wave = |hz: f32| (seconds * hz * std::f32::consts::TAU).sin();
     // Fades in and out over 20 ms, because an abrupt edge clicks.
     let pulse = |at: f32, long: f32| (at.min(long - at) / 0.02).clamp(0.0, 1.0);
-    if kind == Tone::Ring as u8 {
-        let at = seconds % 2.4;
-        0.16 * (pulse(at, 0.35) * wave(587.3) + pulse(at - 0.4, 0.6) * wave(784.0))
-    } else if kind == Tone::Waiting as u8 {
-        0.06 * pulse(seconds % 4.0, 1.0) * wave(425.0)
-    } else if kind == Tone::End as u8 {
-        0.14 * (pulse(seconds, 0.16) * wave(493.9) + pulse(seconds - 0.2, 0.26) * wave(370.0))
-    } else {
-        0.0
-    }
+    if kind == Tone::Waiting as u8 { 0.06 * pulse(seconds % 4.0, 1.0) * wave(425.0) } else { 0.0 }
 }
 
 pub struct Speaker {
@@ -386,16 +373,6 @@ mod tests {
         assert!(out.len().abs_diff(RATE as usize) < 20, "{} samples", out.len());
         let middle = &out[1000..15000];
         (middle.iter().map(|s| f64::from(s * s)).sum::<f64>() / middle.len() as f64 * 2.0).sqrt()
-    }
-
-    #[test]
-    fn the_end_tone_plays_once() {
-        let loud = |from: f32, to: f32| {
-            let at = |s: f32| (s * RATE as f32) as u64;
-            (at(from)..at(to)).map(|t| tone(Tone::End as u8, t).abs()).fold(0.0, f32::max)
-        };
-        assert!(loud(0.0, 0.16) > 0.1 && loud(0.2, 0.46) > 0.1);
-        assert_eq!((loud(0.165, 0.195), loud(0.47, 10.0)), (0.0, 0.0));
     }
 
     #[test]

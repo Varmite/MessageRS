@@ -1,0 +1,243 @@
+//! Tells the user about messages and calls while they look elsewhere, with Windows' own notifications.
+use crate::sound::{self, Slot};
+use crate::wa::{Error, Wa};
+use crate::{settings, store};
+use eframe::egui::ViewportCommand;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// A message that just arrived.
+pub struct New {
+    pub chat: String,
+    pub sender: String,
+    pub text: String,
+}
+
+/// A burst of messages makes one sound.
+const PAUSE: Duration = Duration::from_millis(1500);
+const CALL: &str = "call";
+
+/// What the user is looking at.
+#[derive(Default, Clone, PartialEq)]
+pub struct Viewing {
+    pub focused: bool,
+    pub chat: Option<String>,
+}
+
+impl Wa {
+    pub(crate) fn announce(self: &Arc<Self>, news: Vec<New>) -> Result<(), Error> {
+        let settings = settings::get();
+        if !settings.notify {
+            return Ok(());
+        }
+        let viewing = self.viewing.lock().unwrap().clone();
+        let mut heard = false;
+        for new in news {
+            let chat = self.store.canonical(&new.chat)?;
+            if self.store.muted(&chat)? || (viewing.focused && viewing.chat.as_ref() == Some(&chat)) {
+                continue;
+            }
+            heard = true;
+            if viewing.focused {
+                continue; // the chat list shows it
+            }
+            let title = self.store.title(&chat)?;
+            let text = match (settings.preview, store::is_group(&chat)) {
+                (false, _) => "New message".into(),
+                (true, true) => format!("{}: {}", self.store.name(&new.sender)?, new.text),
+                (true, false) => new.text,
+            };
+            let this = self.clone();
+            let open = chat.clone();
+            let clicked = move |_: &str| this.show_chat(&open);
+            if let Err(e) = show(&chat, &title, &text, self.avatar(&chat).as_deref(), false, clicked) {
+                eprintln!("could not show a notification: {e}");
+            }
+        }
+        static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+        let mut last = LAST.lock().unwrap();
+        if heard && last.is_none_or(|at| at.elapsed() > PAUSE) && !busy() {
+            *last = Some(Instant::now());
+            sound::play(Slot::Message);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn announce_call(self: &Arc<Self>, chat: &str, name: &str, kind: &str) {
+        if !settings::get().notify || self.viewing.lock().unwrap().focused {
+            return;
+        }
+        let (this, open) = (self.clone(), chat.to_owned());
+        let clicked = move |button: &str| match button {
+            "decline" => this.hang_up(),
+            _ => {
+                this.show_chat(&open);
+                if button == "answer" {
+                    this.answer();
+                }
+            }
+        };
+        if let Err(e) = show(CALL, name, kind, self.avatar(chat).as_deref(), true, clicked) {
+            eprintln!("could not show a notification: {e}");
+        }
+    }
+
+    pub(crate) fn forget_call() {
+        hide(CALL);
+    }
+
+    /// Brings the window forward with this chat open.
+    fn show_chat(&self, chat: &str) {
+        *self.wanted.lock().unwrap() = Some(chat.to_owned());
+        self.ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+        self.ctx.send_viewport_cmd(ViewportCommand::Focus);
+        self.ctx.request_repaint();
+    }
+}
+
+/// Makes text safe inside XML, without the control characters it cannot hold.
+fn escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\n' | '\t' => out.push(c),
+            c if c.is_control() || matches!(c, '\u{FFFE}' | '\u{FFFF}') => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn xml(title: &str, text: &str, photo: Option<&Path>, call: bool) -> String {
+    let short: String = text.chars().take(300).collect();
+    let photo = photo.map(|p| format!(r#"<image placement="appLogoOverride" hint-crop="circle" src="{}"/>"#, escape(&p.to_string_lossy()))).unwrap_or_default();
+    let (kind, buttons) = if call {
+        let button = |text: &str, id: &str| format!(r#"<action content="{text}" arguments="{id}" activationType="foreground"/>"#);
+        (r#" scenario="incomingCall""#, format!("<actions>{}{}</actions>", button("Answer", "answer"), button("Decline", "decline")))
+    } else {
+        ("", String::new())
+    };
+    // Silent, because the app plays the chosen sound itself.
+    format!(
+        r#"<toast launch="open"{kind}><visual><binding template="ToastGeneric"><text>{}</text><text>{}</text>{photo}</binding></visual>{buttons}<audio silent="true"/></toast>"#,
+        escape(title),
+        escape(&short)
+    )
+}
+
+#[cfg(windows)]
+mod toast {
+    use super::{Error, Path};
+    use std::collections::HashMap;
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    use std::sync::Mutex;
+    use windows::Data::Xml::Dom::XmlDocument;
+    use windows::Foundation::TypedEventHandler;
+    use windows::UI::Notifications::{ToastActivatedEventArgs, ToastNotification, ToastNotificationManager};
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegSetKeyValueW};
+    use windows::Win32::UI::Shell::{QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_QUIET_TIME, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
+    use windows::core::{HSTRING, Interface};
+
+    const ID: &str = "Varmite.MessageRS";
+
+    /// Clicks only arrive while the notification is kept.
+    static SHOWN: Mutex<Option<HashMap<String, ToastNotification>>> = Mutex::new(None);
+
+    /// Windows only shows notifications of programs it knows by name.
+    pub fn register(icon: &Path) {
+        let key = HSTRING::from(format!("Software\\Classes\\AppUserModelId\\{ID}"));
+        for (name, value) in [("DisplayName", "MessageRS"), ("IconUri", &*icon.to_string_lossy())] {
+            let value: Vec<u16> = value.encode_utf16().chain([0]).collect();
+            // SAFETY: the pointer and the size describe `value`, which outlives the call.
+            let result =
+                unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, &key, &HSTRING::from(name), REG_SZ.0, Some(value.as_ptr().cast()), 2 * value.len() as u32) };
+            if let Err(e) = result.ok() {
+                eprintln!("could not register for notifications: {e}");
+            }
+        }
+    }
+
+    /// One notification per `tag`: a newer one takes its place.
+    pub fn show(tag: &str, xml: &str, clicked: impl Fn(&str) + Send + 'static) -> Result<(), Error> {
+        let document = XmlDocument::new()?;
+        document.LoadXml(&HSTRING::from(xml))?;
+        let toast = ToastNotification::CreateToastNotification(&document)?;
+        let mut hash = DefaultHasher::new();
+        tag.hash(&mut hash);
+        toast.SetTag(&HSTRING::from(format!("{:x}", hash.finish())))?;
+        toast.Activated(&TypedEventHandler::new(move |_, args: windows::core::Ref<windows::core::IInspectable>| {
+            let args = args.ok()?.cast::<ToastActivatedEventArgs>()?.Arguments()?;
+            clicked(&args.to_string());
+            Ok(())
+        }))?;
+        ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(ID))?.Show(&toast)?;
+        SHOWN.lock().unwrap().get_or_insert_default().insert(tag.to_owned(), toast);
+        Ok(())
+    }
+
+    pub fn hide(tag: &str) {
+        let Some(toast) = SHOWN.lock().unwrap().as_mut().and_then(|shown| shown.remove(tag)) else { return };
+        // Fails when the user closed it already.
+        let _ = ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(ID)).and_then(|n| n.Hide(&toast));
+    }
+
+    /// Whether a game, a film or a presentation fills the screen.
+    pub fn busy() -> bool {
+        // SAFETY: takes no input.
+        let state = unsafe { SHQueryUserNotificationState() };
+        state.is_ok_and(|s| [QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_QUIET_TIME, QUNS_RUNNING_D3D_FULL_SCREEN].contains(&s))
+    }
+}
+
+#[cfg(not(windows))]
+mod toast {
+    use super::{Error, Path};
+    pub fn register(_: &Path) {}
+    pub fn show(_: &str, _: &str, _: impl Fn(&str) + Send + 'static) -> Result<(), Error> {
+        Ok(())
+    }
+    pub fn hide(_: &str) {}
+    pub fn busy() -> bool {
+        false
+    }
+}
+
+use toast::busy;
+pub use toast::hide;
+
+/// Call once at the start. Keeps the icon in `dir`.
+pub fn register(dir: &Path) {
+    let icon = dir.join("icon.png");
+    if !icon.exists()
+        && let Err(e) = std::fs::write(&icon, include_bytes!("../assets/icon.png"))
+    {
+        eprintln!("could not save the icon: {e}");
+    }
+    toast::register(&icon);
+}
+
+fn show(tag: &str, title: &str, text: &str, photo: Option<&Path>, call: bool, clicked: impl Fn(&str) + Send + 'static) -> Result<(), Error> {
+    toast::show(tag, &xml(title, text, photo, call), clicked)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn any_message_makes_a_valid_notification() {
+        use windows::Data::Xml::Dom::XmlDocument;
+        for call in [false, true] {
+            let xml = xml("<Ana> & \"Bo\"", "1 < 2 && ]]> 👋\n\u{0}\u{1b}\u{FFFF}'", Some(Path::new("C:\\a & b\\c.jpg")), call);
+            let document = XmlDocument::new().unwrap();
+            document.LoadXml(&xml.as_str().into()).unwrap();
+            assert!(document.InnerText().unwrap().to_string().contains("<Ana> & \"Bo\"1 < 2 && ]]> 👋"));
+        }
+    }
+}

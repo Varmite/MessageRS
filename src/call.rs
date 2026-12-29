@@ -1,5 +1,6 @@
 //! Voice and video calls with one person or a group. The library carries the call; this connects it to the devices and the interface.
 use crate::av::{Camera, Mic, Screen, Speaker, Tone};
+use crate::sound::{self, Ringing, Slot};
 use crate::store::{self, Msg};
 use crate::wa::{Error, Status, Wa};
 use eframe::egui::{self, ColorImage, UserAttentionType, ViewportCommand};
@@ -72,6 +73,7 @@ struct Live {
     only_theirs: bool,
     /// Stands in for a missing camera: never sends a picture, but must stay open.
     no_pictures: Option<Sender<Vec<u8>>>,
+    ringing: Option<Ringing>,
     speaker: Option<Speaker>,
     mic: Option<Mic>,
     camera: Option<Camera>,
@@ -161,6 +163,7 @@ impl Wa {
             switching: false,
             only_theirs: false,
             no_pictures: None,
+            ringing: None,
             speaker: None,
             mic: None,
             camera: None,
@@ -184,9 +187,8 @@ impl Wa {
         let mut live = self.calls.live();
         let Some(l) = live.as_mut().filter(|l| l.call.phase == Phase::Incoming) else { return };
         l.call.phase = Phase::Connecting;
-        if let Some(speaker) = &l.speaker {
-            speaker.tone(Tone::None);
-        }
+        l.ringing = None;
+        Self::forget_call();
         self.rt.spawn(self.clone().connect(l.n, l.call.chat.clone(), l.call.video, l.offer.clone()));
     }
 
@@ -207,10 +209,7 @@ impl Wa {
                 _ => return Err(format!("This group is too big. A call can have {MOST_PEOPLE} people.").into()),
             }
         }
-        let speaker = match self.calls.with(n, |l| l.speaker.take()).flatten() {
-            Some(speaker) => speaker,
-            None => blocking(|| Speaker::open(Tone::None)).await?,
-        };
+        let speaker = blocking(|| Speaker::open(Tone::None)).await?;
         let (sound_out, heard) = (speaker.frames.clone(), speaker.heard.clone());
         let (mic, sound_in) = blocking(move || Mic::open(heard)).await?;
         // Without a camera, a video call still shows the other side.
@@ -398,24 +397,22 @@ impl Wa {
     fn end(self: &Arc<Self>, n: u64, why: &str) {
         let ended = self.calls.with(n, |l| {
             let rang = l.call.phase == Phase::Incoming;
-            if let Some(speaker) = &l.speaker {
-                // A call nobody answered only stops ringing.
-                speaker.tone(if rang { Tone::None } else { Tone::End });
-            }
             l.call.phase = Phase::Ended;
             l.call.note = Some(why.to_owned());
             (l.call.camera, l.call.peer_camera, l.call.asked) = (false, false, false);
-            (l.speaker.take(), (l.handle.take(), l.mic.take(), l.camera.take()))
+            (rang, (l.ringing.take(), l.speaker.take(), l.handle.take(), l.mic.take(), l.camera.take()))
         });
-        let Some((speaker, rest)) = ended else { return };
+        let Some((rang, rest)) = ended else { return };
+        Self::forget_call();
+        // A call nobody answered only stops ringing.
+        if !rang {
+            sound::play(Slot::End);
+        }
         self.ctx.request_repaint();
         let this = self.clone();
         self.rt.spawn(async move {
             drop(rest);
-            // Long enough for the tone.
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            drop(speaker);
-            tokio::time::sleep(Duration::from_secs(3)).await;
+            tokio::time::sleep(Duration::from_secs(4)).await;
             this.calls.live().take_if(|l| l.n == n);
             this.ctx.request_repaint();
         });
@@ -634,16 +631,17 @@ impl Wa {
                 // While in another call, this one keeps ringing on the phone.
                 let Ok(n) = self.begin(self.store.canonical(&chat)?, *is_video, Phase::Incoming, Some(call.clone())) else { return Ok(()) };
                 self.ctx.send_viewport_cmd(ViewportCommand::RequestUserAttention(UserAttentionType::Critical));
-                match Speaker::open(Tone::Ring) {
-                    Ok(speaker) => {
-                        self.calls.with(n, |l| {
-                            // Answered in the meantime.
-                            if l.call.phase != Phase::Incoming {
-                                speaker.tone(Tone::None);
-                            }
-                            l.speaker.get_or_insert(speaker);
-                        });
-                    }
+                if let Some(call) = self.call() {
+                    let kind = if call.video { "video" } else { "voice" };
+                    let kind = match &call.caller {
+                        Some(caller) => format!("{caller} started a group {kind} call"),
+                        None => format!("Incoming {kind} call"),
+                    };
+                    self.announce_call(&call.chat, &call.name, &kind);
+                }
+                match sound::ring() {
+                    // Dropped at once if it was answered in the meantime.
+                    Ok(ringing) => drop(self.calls.with(n, |l| l.ringing = (l.call.phase == Phase::Incoming).then_some(ringing))),
                     Err(e) => eprintln!("cannot ring: {e}"),
                 }
             }

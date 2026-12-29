@@ -7,6 +7,8 @@ DefaultDirName={autopf}\MessageRS
 DisableProgramGroupPage=yes
 ; Installs for this user only, so Windows asks for no administrator password.
 PrivilegesRequired=lowest
+; Meant for installers with administrator rights. The app would inherit it when opened from here, and then not find an FFmpeg that winget installed as links.
+RedirectionGuard=no
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 SetupIconFile=assets\icon.ico
@@ -27,9 +29,24 @@ Source: "target\release\messagers.exe"; DestDir: "{app}"; DestName: "MessageRS.e
 Source: "LICENSE"; DestDir: "{app}\licenses"; DestName: "MessageRS.txt"; Flags: ignoreversion
 Source: "assets\*-OFL.txt"; DestDir: "{app}\licenses"; Flags: ignoreversion
 
+[Registry]
+; Written by the app itself, for its notifications.
+Root: HKCU; Subkey: "Software\Classes\AppUserModelId\Varmite.MessageRS"; Flags: uninsdeletekey dontcreatekey
+
 [Icons]
 Name: "{autoprograms}\MessageRS"; Filename: "{app}\MessageRS.exe"
 Name: "{autodesktop}\MessageRS"; Filename: "{app}\MessageRS.exe"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\MessageRS.exe"; Description: "{cm:LaunchProgram,MessageRS}"; Flags: nowait postinstall skipifsilent
+
+[Code]
+// The app names itself in /RELAUNCH when it updates. This also runs when the update failed.
+procedure DeinitializeSetup;
+var
+  App: String;
+  Code: Integer;
+begin
+  App := ExpandConstant('{param:RELAUNCH|}');
+  if App <> '' then Exec(App, '', '', SW_SHOWNORMAL, ewNoWait, Code);
+end;

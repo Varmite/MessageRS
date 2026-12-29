@@ -1,6 +1,8 @@
 //! Connection to WhatsApp: linking, receiving into the store, sending.
 use crate::call::Calls;
 use crate::media::{self, Format, Kind, Media};
+use crate::notify::{self, New, Viewing};
+use crate::profile::Profile;
 use crate::store::{self, Msg, READ, Revoker, Store, WAITING};
 use eframe::egui;
 use std::collections::{HashMap, HashSet};
@@ -79,6 +81,8 @@ const FRESH_MEDIA: i64 = 14 * 24 * 3600;
 
 /// More than any photo or video WhatsApp lets people send as such.
 const DOWNLOAD_LIMIT: u64 = 256 << 20;
+/// Messages older than this many seconds came while the app was closed, and the phone has told of them already.
+const NEWS: i64 = 120;
 
 pub struct Wa {
     dir: PathBuf,
@@ -105,6 +109,11 @@ pub struct Wa {
     typing: Mutex<HashMap<(String, String), (ChatActivity, Instant)>>,
     /// Something to tell the user that no message on screen can show.
     notice: Mutex<Option<String>>,
+    /// What the user sees right now, which needs no notification.
+    pub viewing: Mutex<Viewing>,
+    /// The chat of a notification that was clicked.
+    pub wanted: Mutex<Option<String>>,
+    pub(crate) profiles: Mutex<HashMap<String, Profile>>,
     /// Keeps a long chat list from flooding the server with photo requests.
     avatar_slots: tokio::sync::Semaphore,
 }
@@ -164,20 +173,20 @@ fn whole(m: &Msg) -> Option<wa::Message> {
     }
 }
 
-/// Stores a message, or carries out what it does to an earlier one.
-fn receive(tx: &store::Tx, info: &MessageInfo, message: &wa::Message) -> rusqlite::Result<()> {
+/// Stores a message, or carries out what it does to an earlier one. Returns whether it is new.
+fn receive(tx: &store::Tx, info: &MessageInfo, message: &wa::Message) -> rusqlite::Result<bool> {
     if let Some(text) = describe(message) {
         return incoming(tx, info, text, keep_bytes(message));
     }
     let (src, m) = (&info.source, message.get_base_message());
     let (chat, sender) = (src.chat.to_non_ad_string(), src.sender.to_non_ad_string());
     if !store::is_chat(&chat) {
-        return Ok(());
+        return Ok(false);
     }
     if let Some(reaction) = m.reaction_message.as_option() {
         let id = reaction.key.as_option().and_then(|k| k.id.as_deref()).unwrap_or_default();
         let ts = reaction.sender_timestamp_ms.unwrap_or(info.timestamp.as_secs() * 1000);
-        return tx.react(&chat, id, if src.is_from_me { "" } else { &sender }, reaction.text.as_deref().unwrap_or_default(), ts);
+        return tx.react(&chat, id, if src.is_from_me { "" } else { &sender }, reaction.text.as_deref().unwrap_or_default(), ts).map(|()| false);
     }
     if let Some(protocol) = m.protocol_message.as_option()
         && protocol.r#type == Some(protocol_message::Type::REVOKE)
@@ -187,16 +196,16 @@ fn receive(tx: &store::Tx, info: &MessageInfo, message: &wa::Message) -> rusqlit
             _ if src.is_from_me => Revoker::Me,
             _ => Revoker::Person(&sender),
         };
-        return tx.revoke(&chat, protocol.key.as_option().and_then(|k| k.id.as_deref()).unwrap_or_default(), by);
+        return tx.revoke(&chat, protocol.key.as_option().and_then(|k| k.id.as_deref()).unwrap_or_default(), by).map(|()| false);
     }
-    Ok(())
+    Ok(false)
 }
 
-fn incoming(tx: &store::Tx, info: &MessageInfo, text: String, media: Option<Vec<u8>>) -> rusqlite::Result<()> {
+fn incoming(tx: &store::Tx, info: &MessageInfo, text: String, media: Option<Vec<u8>>) -> rusqlite::Result<bool> {
     let src = &info.source;
     let chat = src.chat.to_non_ad_string();
     if !store::is_chat(&chat) {
-        return Ok(());
+        return Ok(false);
     }
     let sender = src.sender.to_non_ad_string();
     for (a, b) in [(&src.sender, &src.sender_alt), (&src.chat, &src.recipient_alt)] {
@@ -215,7 +224,7 @@ fn incoming(tx: &store::Tx, info: &MessageInfo, text: String, media: Option<Vec<
     if new {
         tx.touch_chat(&chat, None, ts, !src.is_from_me as i64)?;
     }
-    Ok(())
+    Ok(new)
 }
 
 fn history(store: &Store, sync: &whatsapp_rust::types::events::LazyHistorySync) -> Result<(), Error> {
@@ -296,10 +305,10 @@ fn save_whole(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 /// `None` when there is no photo, or its owner hides it.
-async fn load_avatar(client: &Client, jid: &str) -> Result<Option<Vec<u8>>, Error> {
+async fn load_avatar(client: &Client, jid: &str, size: ProfilePictureType) -> Result<Option<Vec<u8>>, Error> {
     let jid: Jid = jid.parse()?;
     let target = if store::is_group(&jid.to_string()) { ProfilePictureTarget::Group(&jid) } else { ProfilePictureTarget::Contact(&jid) };
-    let request = ProfilePictureRequest::new(target, ProfilePictureType::Preview);
+    let request = ProfilePictureRequest::new(target, size);
     let ProfilePictureLookup::Found(picture) = client.pictures().lookup(request).await? else { return Ok(None) };
     let response = client.http_client().execute(HttpRequest::get(picture.url)).await?;
     if response.status_code != 200 {
@@ -360,6 +369,9 @@ impl Wa {
             files: Mutex::default(),
             typing: Mutex::default(),
             notice: Mutex::default(),
+            viewing: Mutex::default(),
+            wanted: Mutex::default(),
+            profiles: Mutex::default(),
             avatar_slots: tokio::sync::Semaphore::new(2),
         });
         let (tx, rx) = mpsc::channel::<Arc<Event>>();
@@ -417,10 +429,19 @@ impl Wa {
         Ok(())
     }
 
-    fn save(&self, batch: &[InboundMessage]) -> rusqlite::Result<()> {
+    fn save(self: &Arc<Self>, batch: &[InboundMessage]) -> rusqlite::Result<()> {
+        let mut news = vec![];
+        let recent = now().as_secs() as i64 - NEWS;
         self.store.write(|tx| {
             for m in batch {
-                receive(tx, &m.info, &m.message)?;
+                let src = &m.info.source;
+                if receive(tx, &m.info, &m.message)?
+                    && !src.is_from_me
+                    && m.info.timestamp.as_secs() > recent
+                    && let Some(text) = describe(&m.message)
+                {
+                    news.push(New { chat: src.chat.to_non_ad_string(), sender: src.sender.to_non_ad_string(), text });
+                }
             }
             Ok(())
         })?;
@@ -430,6 +451,15 @@ impl Wa {
             self.typing.lock().unwrap().remove(&(chat, m.info.source.sender.to_non_ad_string()));
         }
         self.changed();
+        if !news.is_empty() {
+            // Windows can be slow to answer, and the server is waiting for this message to be saved.
+            let this = self.clone();
+            std::thread::spawn(move || {
+                if let Err(e) = this.announce(news) {
+                    eprintln!("could not notify about a message: {e}");
+                }
+            });
+        }
         Ok(())
     }
 
@@ -492,12 +522,21 @@ impl Wa {
             Event::DeleteMessageForMeUpdate(d) => {
                 self.store.write(|tx| tx.hide(&d.chat_jid.to_non_ad_string(), &d.message_id))?;
             }
+            Event::MuteUpdate(m) => {
+                let until = match (m.action.muted, m.action.mute_end_timestamp) {
+                    (Some(true), Some(until)) if until > 0 => until,
+                    (Some(true), _) => i64::MAX,
+                    _ => 0,
+                };
+                self.store.mute(&m.jid.to_non_ad_string(), until)?;
+            }
             Event::PictureUpdate(p) => {
                 let jid = self.store.canonical(&p.jid.to_non_ad_string())?;
-                let path = self.avatar_path(&jid);
-                let _ = std::fs::remove_file(&path);
-                self.files.lock().unwrap().remove(&path);
-                self.new_avatars.lock().unwrap().push(path);
+                for path in [self.avatar_path(&jid), self.full_photo_path(&jid)] {
+                    let _ = std::fs::remove_file(&path);
+                    self.files.lock().unwrap().remove(&path);
+                    self.new_avatars.lock().unwrap().push(path);
+                }
                 self.avatars.lock().unwrap().remove(&jid);
             }
             Event::Receipt(r) => {
@@ -1020,7 +1059,7 @@ impl Wa {
             let (this, jid, path) = (self.clone(), jid.to_owned(), path.clone());
             self.rt.spawn(async move {
                 let _slot = this.avatar_slots.acquire().await;
-                match load_avatar(&client, &jid).await {
+                match load_avatar(&client, &jid, ProfilePictureType::Preview).await {
                     Ok(Some(bytes)) => {
                         if let Err(e) = save_whole(&path, &bytes) {
                             eprintln!("could not save a profile photo: {e}");
@@ -1036,6 +1075,30 @@ impl Wa {
         None
     }
 
+    pub fn full_photo_path(&self, jid: &str) -> PathBuf {
+        self.avatar_path(&format!("full_{jid}"))
+    }
+
+    pub(crate) async fn load_full_photo(&self, jid: &str) -> Result<(), Error> {
+        let path = self.full_photo_path(jid);
+        let Some(client) = self.client().filter(|_| !self.has(&path)) else { return Ok(()) };
+        if let Some(bytes) = load_avatar(&client, jid, ProfilePictureType::Full).await? {
+            save_whole(&path, &bytes)?;
+            self.files.lock().unwrap().remove(&path);
+        }
+        Ok(())
+    }
+
+    pub fn own_name(&self) -> String {
+        self.client().map(|c| c.push_name()).filter(|name| !name.is_empty()).unwrap_or_else(|| "You".into())
+    }
+
+    /// Shows a note that goes away by itself.
+    pub fn say(&self, text: String) {
+        *self.notice.lock().unwrap() = Some(text);
+        self.ctx.request_repaint();
+    }
+
     pub fn take_new_avatars(&self) -> Vec<PathBuf> {
         std::mem::take(&mut self.new_avatars.lock().unwrap())
     }
@@ -1048,6 +1111,7 @@ impl Wa {
     pub fn mark_read(self: &Arc<Self>, chat: &str) -> Result<(), Error> {
         let Some(client) = self.client() else { return Ok(()) };
         let Some(unread) = self.store.take_unread(chat)? else { return Ok(()) };
+        notify::hide(chat);
         self.changed();
         let jid: Jid = unread.wire.parse()?;
         let mut by_sender: HashMap<String, Vec<String>> = HashMap::new();

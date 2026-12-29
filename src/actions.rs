@@ -1,8 +1,9 @@
 //! What can be done with messages: reacting, answering, forwarding, saving, selecting and deleting.
 use crate::ffmpeg;
+use crate::profile::Act;
+use crate::settings::Page;
 use crate::store::{self, Chat, Msg};
 use crate::theme::c;
-use crate::update::{self, State};
 use crate::wa::Row;
 use crate::{App, bold, card, chat_row, emoji_picker, icon_button, icons};
 use eframe::egui::{self, Align, Color32, Layout, Margin, Pos2, RichText, Stroke, Vec2, vec2};
@@ -25,7 +26,9 @@ pub struct Menu {
 pub enum Dialog {
     /// Offers to install FFmpeg.
     Ffmpeg,
-    Settings,
+    Settings(Page),
+    /// About this person or group.
+    Profile(String),
     Delete(Vec<String>),
     Forward {
         ids: Vec<String>,
@@ -189,7 +192,7 @@ impl App {
         // Settings open without a chat. The others start from a message in one.
         let jid = self.open.clone().unwrap_or_default();
         let modal = egui::Modal::new(egui::Id::unique("dialog")).frame(card().inner_margin(22));
-        let (mut result, mut close) = (None, false);
+        let (mut result, mut close, mut next, mut act) = (None, false, None, None);
         let shown = modal.show(ui.ctx(), |ui| match &mut dialog {
             Dialog::Ffmpeg => {
                 ui.set_width(330.0);
@@ -216,42 +219,8 @@ impl App {
                     close = ui.add(egui::Button::new(label).min_size(vec2(ui.available_width(), 38.0))).clicked();
                 });
             }
-            Dialog::Settings => {
-                ui.set_width(330.0);
-                ui.label(RichText::new("Settings").font(bold(18.0)));
-                ui.add_space(12.0);
-                ui.label(format!("MessageRS {}", update::VERSION));
-                let state = self.updates.state();
-                let (note, color) = match &state {
-                    State::Checking => ("Checking for updates…".into(), c().muted),
-                    State::Current => ("You have the newest version.".into(), c().muted),
-                    State::Newer(version) => (format!("Version {version} is available."), c().accent),
-                    State::Failed(e) => (e.clone(), c().error),
-                };
-                ui.label(RichText::new(note).size(13.0).color(color));
-                ui.add_space(16.0);
-                let ffmpeg = self.ffmpeg.state();
-                if ffmpeg != ffmpeg::State::Installed {
-                    ui.label(RichText::new("Videos, voice notes and your camera need FFmpeg.").size(13.0).color(c().muted));
-                    ui.add_space(6.0);
-                    self.install_ffmpeg(ui, &ffmpeg);
-                    ui.add_space(12.0);
-                }
-                ui.vertical_centered(|ui| {
-                    let wide = vec2(ui.available_width(), 38.0);
-                    if let State::Newer(version) = &state {
-                        let button = egui::Button::new(RichText::new("Download update").color(c().on_fill)).fill(c().fill);
-                        if ui.add(button.min_size(wide)).clicked() {
-                            self.updates.download(version);
-                        }
-                    }
-                    let check = egui::Button::new("Check for updates").min_size(wide);
-                    if ui.add_enabled(state != State::Checking, check).clicked() {
-                        self.updates.check();
-                    }
-                    close = ui.add(egui::Button::new("Close").min_size(wide)).clicked();
-                });
-            }
+            Dialog::Settings(page) => close = self.settings_page(ui, page, &mut next),
+            Dialog::Profile(jid) => (close, act) = self.profile_page(ui, jid),
             Dialog::Delete(ids) => {
                 let msgs = self.msgs(ids);
                 let now = jiff::Timestamp::now().as_second();
@@ -318,6 +287,18 @@ impl App {
                 });
             }
         });
+        if let Some(Dialog::Profile(jid)) = next {
+            return self.view_profile(&jid);
+        }
+        match act {
+            Some(Act::Chat(jid)) => return self.select(jid),
+            Some(Act::Person(jid)) => return self.view_profile(&jid),
+            Some(Act::Call(jid, video)) => {
+                self.error = self.wa.start_call(&jid, video).err().map(|e| e.to_string());
+                return;
+            }
+            None => {}
+        }
         if let Some(result) = result {
             self.error = result.err().map(|e| e.to_string());
             self.selected.clear();
@@ -331,7 +312,7 @@ impl App {
     }
 
     /// The install button, or how the installation is going.
-    fn install_ffmpeg(&self, ui: &mut egui::Ui, state: &ffmpeg::State) {
+    pub fn install_ffmpeg(&self, ui: &mut egui::Ui, state: &ffmpeg::State) {
         if let ffmpeg::State::Failed(e) = state {
             ui.label(RichText::new(e).size(13.0).color(c().error));
             ui.add_space(8.0);

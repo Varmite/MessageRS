@@ -6,7 +6,11 @@ mod call;
 mod call_view;
 mod ffmpeg;
 mod media;
+mod notify;
 mod player;
+mod profile;
+mod settings;
+mod sound;
 mod store;
 mod theme;
 mod update;
@@ -69,6 +73,8 @@ struct App {
     selected: Vec<String>,
     menu: Option<actions::Menu>,
     dialog: Option<actions::Dialog>,
+    /// Whether the chat of the open profile is muted.
+    muted: bool,
     /// The photo or video shown in full.
     viewer: Option<String>,
     /// What plays right now, by message or file.
@@ -128,8 +134,10 @@ impl App {
         let lock = std::fs::File::create(dir.join("lock"))?;
         lock.try_lock().map_err(|_| "MessageRS is already running")?;
         style(&cc.egui_ctx);
+        settings::open(&dir, &cc.egui_ctx);
+        notify::register(&dir);
         let wa = Wa::start(dir.clone(), cc.egui_ctx.clone())?;
-        let updates = update::Updates::new(wa.runtime(), cc.egui_ctx.clone());
+        let updates = update::Updates::new(wa.runtime(), cc.egui_ctx.clone(), &dir);
         let ffmpeg = ffmpeg::Ffmpeg::new(cc.egui_ctx.clone());
         let offered = dir.join("ffmpeg-offered");
         let offer = ffmpeg.state() == ffmpeg::State::Missing && !offered.exists();
@@ -151,6 +159,7 @@ impl App {
             selected: vec![],
             menu: None,
             dialog: offer.then_some(actions::Dialog::Ffmpeg),
+            muted: false,
             viewer: None,
             player: None,
             scrub: None,
@@ -335,16 +344,28 @@ impl App {
                     ui.memory_mut(|m| m.request_focus(search_id));
                 }
                 if icon_button(ui, icons::GEAR, "Settings", true).clicked() {
-                    self.dialog = Some(actions::Dialog::Settings);
+                    self.dialog = Some(actions::Dialog::Settings(settings::Page::Look));
                 }
                 ui.add(egui::Label::new(RichText::new(note).small().color(c().muted)).truncate());
             });
         });
         ui.add_space(12.0);
-        if let update::State::Newer(version) = self.updates.state() {
-            let text = RichText::new(format!("{}   Download version {version}", icons::DOWNLOAD_SIMPLE)).color(c().on_fill);
+        let update = match self.updates.state() {
+            update::State::Newer(release) => Some(format!("Update to version {}", release.version)),
+            update::State::Downloading(percent) => Some(format!("Downloading update, {percent}%")),
+            update::State::Ready => Some("Restart to update".into()),
+            _ => None,
+        };
+        if let Some(text) = update {
+            let text = RichText::new(format!("{}   {text}", icons::DOWNLOAD_SIMPLE)).color(c().on_fill);
             if ui.add(egui::Button::new(text).fill(c().fill).min_size(vec2(ui.available_width(), 38.0))).clicked() {
-                self.updates.download(&version);
+                // Settings show how it goes.
+                self.dialog = Some(actions::Dialog::Settings(settings::Page::App));
+                match self.updates.state() {
+                    update::State::Newer(release) => self.updates.download(release),
+                    update::State::Ready => self.updates.restart(),
+                    _ => {}
+                }
             }
             ui.add_space(12.0);
         }
@@ -409,11 +430,12 @@ impl App {
                 if !self.selected.is_empty() {
                     return self.selection_bar(ui);
                 }
+                let mut profile = false;
                 ui.horizontal(|ui| {
                     let (rect, _) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::hover());
                     avatar(ui, rect.center(), 21.0, &title, jid, self.photo(jid));
                     ui.add_space(6.0);
-                    ui.vertical(|ui| {
+                    let names = ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 1.0;
                         ui.label(RichText::new(&title).font(bold(16.0)));
                         let (note, color) = match self.wa.typing().remove(jid) {
@@ -422,6 +444,12 @@ impl App {
                         };
                         ui.label(RichText::new(note).size(12.5).color(color));
                     });
+                    let person = ui.interact(rect.union(names.response.rect), ui.scope_id().with("profile"), Sense::click());
+                    person.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "View profile"));
+                    if person.has_focus() {
+                        ui.painter().rect_stroke(person.rect.expand(3.0), 10.0, egui::Stroke::new(1.5, c().accent), egui::StrokeKind::Outside);
+                    }
+                    profile = person.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("View profile").clicked();
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if icon_button(ui, icons::MAGNIFYING_GLASS, "Search this chat", true).clicked() {
                             self.find = if self.find.is_some() { None } else { Some(String::new()) };
@@ -434,6 +462,9 @@ impl App {
                         }
                     });
                 });
+                if profile {
+                    self.view_profile(jid);
+                }
                 if let Some(find) = &mut self.find {
                     ui.add_space(10.0);
                     let edit =
@@ -598,6 +629,10 @@ impl App {
         match click {
             Click::Retry => self.error = self.wa.retry(jid, &self.rows[i].msg).err().map(|e| e.to_string()),
             Click::Menu(at) => self.menu = Some(actions::Menu { id, at, emoji: false }),
+            Click::Sender => {
+                let sender = self.rows[i].msg.sender.clone();
+                self.view_profile(&sender);
+            }
             Click::React(emoji) => self.react(jid, &id, &emoji),
             Click::SaveAll(range) => self.save(range.map(|i| self.rows[i].msg.id.clone()).collect()),
             Click::Select => match self.selected.iter().position(|s| *s == id) {
@@ -720,6 +755,13 @@ impl eframe::App for App {
                 self.dialogs(ui);
             }
             return;
+        }
+        let viewing = notify::Viewing { focused: ui.input(|i| i.focused), chat: self.open.clone() };
+        *self.wa.viewing.lock().unwrap() = viewing;
+        let wanted = self.wa.wanted.lock().unwrap().take();
+        if let Some(jid) = wanted.filter(|jid| self.open.as_ref() != Some(jid)) {
+            self.close_viewer();
+            self.select(jid);
         }
         self.drop_files(ui);
         self.dialogs(ui);
@@ -1158,6 +1200,8 @@ enum Click {
     Retry,
     Menu(egui::Pos2),
     React(String),
+    /// Look at who wrote it.
+    Sender,
     /// Go to the message this one answers.
     Quote(String),
     Select,
@@ -1396,7 +1440,12 @@ fn bubble(ui: &mut egui::Ui, row: &Row, time: &str, show_sender: bool, view: &Vi
         }
         let start = rect.min + PAD;
         if let Some(sender) = sender {
-            ui.put(egui::Rect::from_min_size(start, sender.size()), egui::Label::new(sender));
+            let name_size = sender.size();
+            let name = egui::Label::new(sender).selectable(false).sense(Sense::click());
+            let name = ui.put(egui::Rect::from_min_size(start, name_size), name).on_hover_cursor(egui::CursorIcon::PointingHand);
+            if name.on_hover_text("View profile").clicked() {
+                clicked = Some(Click::Sender);
+            }
         }
         if let Some(forwarded) = forwarded {
             ui.painter().galley(start + vec2(0.0, sender_end), forwarded, faint);
@@ -1497,7 +1546,9 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default().with_inner_size([1100.0, 740.0]).with_min_inner_size([720.0, 480.0]).with_icon(icon),
         ..Default::default()
     };
-    eframe::run_native("MessageRS", options, Box::new(|cc| Ok(Box::new(App::new(cc)?))))
+    eframe::run_native("MessageRS", options, Box::new(|cc| Ok(Box::new(App::new(cc)?))))?;
+    update::finish();
+    Ok(())
 }
 
 #[cfg(test)]

@@ -222,7 +222,8 @@ impl Store {
              CREATE TABLE IF NOT EXISTS lids(lid TEXT PRIMARY KEY, pn TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS account(jid TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS reactions(chat TEXT NOT NULL, id TEXT NOT NULL, sender TEXT NOT NULL, emoji TEXT NOT NULL,
-                 ts INTEGER NOT NULL, PRIMARY KEY(chat,id,sender));",
+                 ts INTEGER NOT NULL, PRIMARY KEY(chat,id,sender));
+             CREATE TABLE IF NOT EXISTS mutes(jid TEXT PRIMARY KEY, until INTEGER NOT NULL);",
         )?;
         // Databases made before media support lack this column.
         if c.prepare("SELECT media FROM messages").is_err() {
@@ -250,7 +251,7 @@ impl Store {
             let switched = old.as_deref() != Some(jid);
             if switched {
                 tx.0.execute_batch(
-                    "DELETE FROM chats; DELETE FROM messages; DELETE FROM names; DELETE FROM lids; DELETE FROM reactions; DELETE FROM account;",
+                    "DELETE FROM chats; DELETE FROM messages; DELETE FROM names; DELETE FROM lids; DELETE FROM reactions; DELETE FROM mutes; DELETE FROM account;",
                 )?;
                 tx.0.execute("INSERT INTO account VALUES (?1)", [jid])?;
             }
@@ -348,6 +349,33 @@ impl Store {
         Ok(name.flatten().unwrap_or_else(|| fallback_name(&jid)))
     }
 
+    /// What a chat is called: like [`Self::name`], or the group's subject.
+    pub fn title(&self, jid: &str) -> Result<String> {
+        let name: Option<Option<String>> = {
+            let db = self.db();
+            let sql = "SELECT coalesce(n.saved,c.name,n.push) FROM (SELECT ?1 jid) j LEFT JOIN chats c USING(jid) LEFT JOIN names n USING(jid)";
+            db.query_row(sql, [jid], |r| r.get(0)).optional()?
+        };
+        Ok(name.flatten().unwrap_or_else(|| fallback_name(jid)))
+    }
+
+    /// Mutes a chat until this time in milliseconds.
+    pub fn mute(&self, jid: &str, until: i64) -> Result<()> {
+        let db = self.db();
+        db.execute("INSERT INTO mutes VALUES (?1,?2) ON CONFLICT(jid) DO UPDATE SET until=excluded.until", params![canonical(&db, jid)?, until])?;
+        Ok(())
+    }
+
+    pub fn muted(&self, jid: &str) -> Result<bool> {
+        let db = self.db();
+        // The mute can be older than the pairing of a person's two ids.
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM mutes WHERE until>?2 AND jid=coalesce((SELECT jid FROM mutes WHERE jid=?1),(SELECT lid FROM lids WHERE pn=?1)))",
+            params![canonical(&db, jid)?, jiff::Timestamp::now().as_millisecond()],
+            |r| r.get(0),
+        )
+    }
+
     /// Existing chats, newest first, then saved contacts without a chat when searching.
     pub fn chats(&self, search: &str) -> Result<Vec<Chat>> {
         let db = self.db();
@@ -443,6 +471,29 @@ mod tests {
 
     fn store() -> Store {
         Store::open(Path::new(":memory:")).unwrap()
+    }
+
+    #[test]
+    fn mutes_end_and_follow_a_person() {
+        let s = store();
+        assert!(!s.muted(LID).unwrap());
+        s.mute(LID, i64::MAX).unwrap();
+        s.write(|tx| tx.link(LID, PN)).unwrap();
+        assert!(s.muted(LID).unwrap() && s.muted(PN).unwrap());
+        s.mute(PN, 0).unwrap();
+        assert!(!s.muted(LID).unwrap() && !s.muted(PN).unwrap());
+        s.mute("1@g.us", 1).unwrap();
+        assert!(!s.muted("1@g.us").unwrap(), "it ended in 1970");
+    }
+
+    #[test]
+    fn titles_prefer_the_saved_name() {
+        let s = store();
+        assert_eq!(s.title(PN).unwrap(), "+15550001111");
+        s.write(|tx| tx.group_name("1@g.us", "Hike").and(tx.push_name(PN, "ana")).and(tx.touch_chat("1@g.us", Some("Hike"), 1, 0))).unwrap();
+        assert_eq!((s.title("1@g.us").unwrap(), s.title(PN).unwrap()), ("Hike".into(), "ana".into()));
+        s.write(|tx| tx.saved_name(PN, "Ana")).unwrap();
+        assert_eq!(s.title(PN).unwrap(), "Ana");
     }
 
     #[test]

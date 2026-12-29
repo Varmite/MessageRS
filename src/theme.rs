@@ -1,7 +1,9 @@
-//! The colors, for dark and light mode. The app follows the mode Windows is in.
+//! The colors, for dark and light mode.
 use eframe::egui::{self, Color32, CornerRadius, Stroke};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+#[derive(Clone, Copy)]
 pub struct Colors {
     pub bg: Color32,
     pub panel: Color32,
@@ -74,11 +76,59 @@ const LIGHT: Colors = Colors {
     shadow: 28,
 };
 
+/// The colors to choose from. The first is the one built into [`DARK`] and [`LIGHT`].
+pub const ACCENTS: [&str; 5] = ["Green", "Blue", "Violet", "Orange", "Pink"];
+
+type Rgb = (u8, u8, u8);
+
+/// What the others change, for dark and light mode: `mine`, `on_mine`, `accent`, `fill`, `on_fill`, `selected`.
+const TINTS: [[[Rgb; 6]; 2]; 4] = [
+    [
+        [(24, 66, 112), (202, 222, 248), (122, 180, 255), (36, 104, 186), (255, 255, 255), (46, 88, 140)],
+        [(204, 226, 255), (44, 76, 118), (16, 92, 186), (132, 186, 255), (8, 30, 64), (176, 208, 248)],
+    ],
+    [
+        [(66, 50, 116), (222, 214, 250), (180, 162, 255), (108, 82, 196), (255, 255, 255), (84, 70, 140)],
+        [(226, 218, 255), (76, 62, 124), (98, 66, 190), (184, 166, 255), (32, 16, 78), (206, 194, 250)],
+    ],
+    [
+        [(104, 58, 18), (250, 222, 196), (255, 172, 96), (168, 82, 18), (255, 255, 255), (122, 80, 44)],
+        [(255, 226, 196), (112, 66, 20), (152, 66, 0), (255, 176, 96), (60, 28, 0), (250, 206, 160)],
+    ],
+    [
+        [(106, 36, 72), (250, 212, 230), (255, 148, 196), (184, 54, 118), (255, 255, 255), (126, 62, 96)],
+        [(255, 216, 232), (116, 46, 80), (172, 28, 98), (255, 158, 200), (72, 8, 40), (250, 190, 216)],
+    ],
+];
+
+static ALL: LazyLock<Vec<[Colors; 2]>> = LazyLock::new(|| {
+    let tinted = |base: Colors, tint: [Rgb; 6]| {
+        let [mine, on_mine, accent, fill, on_fill, selected] = tint.map(|(r, g, b)| Color32::from_rgb(r, g, b));
+        Colors { mine, on_mine, accent, fill, on_fill, selected, ..base }
+    };
+    std::iter::once([DARK, LIGHT]).chain(TINTS.map(|[dark, light]| [tinted(DARK, dark), tinted(LIGHT, light)])).collect()
+});
+
 static IS_LIGHT: AtomicBool = AtomicBool::new(false);
+static ACCENT: AtomicUsize = AtomicUsize::new(0);
+
+fn colors(accent: usize) -> &'static Colors {
+    &ALL[accent][usize::from(IS_LIGHT.load(Ordering::Relaxed))]
+}
 
 /// The colors of the current mode.
 pub fn c() -> &'static Colors {
-    if IS_LIGHT.load(Ordering::Relaxed) { &LIGHT } else { &DARK }
+    colors(ACCENT.load(Ordering::Relaxed))
+}
+
+/// Which of [`ACCENTS`] to use. Call [`install`] afterwards.
+pub fn set_accent(accent: usize) {
+    ACCENT.store(accent, Ordering::Relaxed);
+}
+
+/// The main color of one of [`ACCENTS`].
+pub fn fill_of(accent: usize) -> Color32 {
+    colors(accent).fill
 }
 
 /// Call at the start of each frame, since Windows can switch modes at any time.
@@ -87,8 +137,8 @@ pub fn follow(ctx: &egui::Context) {
 }
 
 pub fn install(ctx: &egui::Context) {
-    ctx.set_theme(egui::ThemePreference::System);
-    for (theme, c) in [(egui::Theme::Dark, &DARK), (egui::Theme::Light, &LIGHT)] {
+    let [dark, light] = &ALL[ACCENT.load(Ordering::Relaxed)];
+    for (theme, c) in [(egui::Theme::Dark, dark), (egui::Theme::Light, light)] {
         ctx.style_mut_of(theme, |s| {
             let v = &mut s.visuals;
             v.panel_fill = c.panel;
@@ -129,8 +179,9 @@ mod tests {
     }
 
     #[test]
-    fn everything_is_readable_in_both_modes() {
-        for (mode, c) in [("dark", &DARK), ("light", &LIGHT)] {
+    fn everything_is_readable_in_every_look() {
+        let all = ACCENTS.iter().zip(ALL.iter()).flat_map(|(name, [dark, light])| [(format!("dark {name}"), dark), (format!("light {name}"), light)]);
+        for (mode, c) in all {
             let text = [
                 ("text", c.text, vec![c.bg, c.panel, c.raised, c.hovered, c.field, c.mine, c.selected]),
                 ("muted", c.muted, vec![c.bg, c.panel, c.raised, c.field]),

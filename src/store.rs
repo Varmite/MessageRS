@@ -4,6 +4,8 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
+/// How messages that can be seen only once are described. Their content is never kept.
+pub const VIEW_ONCE: [&str; 5] = ["View once photo", "View once video", "View once voice message", "View once audio", "View once message"];
 pub const WAITING: &str = "Waiting for this message. Open WhatsApp on your phone.";
 
 pub const FAILED: i64 = -1;

@@ -1528,6 +1528,9 @@ fn bubble(ui: &mut egui::Ui, row: &Row, time: &str, show_sender: bool, view: &Vi
         let words = row.media.as_ref().map_or(&m.text, |media| &media.caption);
         let text = if m.status == store::DELETED {
             ui.painter().layout(format!("{}  {words}", icons::PROHIBIT), FontId::proportional(14.0), faint, max)
+        } else if row.media.is_none() && store::VIEW_ONCE.contains(&m.text.as_str()) {
+            let hint = if m.from_me { "" } else { ". Open it on your phone." };
+            ui.painter().layout(format!("{}  {words}{hint}", icons::NUMBER_CIRCLE_ONE), FontId::proportional(14.0), faint, max)
         } else {
             ui.painter().layout(words.clone(), FontId::proportional(15.0), c().text, max)
         };

@@ -32,7 +32,7 @@ MessageRS asks GitHub for the newest version when it starts. Nothing about you o
 You need Rust, and Visual Studio 2022 Build Tools with C++ and CMake. If CMake is somewhere else, change its path in `.cargo/config.toml`. The setup file also needs Inno Setup 6.
 
 ```powershell
-cargo run        # start the app
+cargo run        # quick build, then start the app. Quit an installed MessageRS first
 .\build.ps1      # make MessageRS.exe and MessageRS-Setup.exe
 ```
 

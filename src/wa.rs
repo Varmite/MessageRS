@@ -13,8 +13,9 @@ use std::time::{Duration, Instant};
 use whatsapp_rust::download::DownloadLimits;
 use whatsapp_rust::features::PresencePolicy;
 use whatsapp_rust::prelude::*;
-use whatsapp_rust::types::events::DecryptFailMode;
+use whatsapp_rust::types::events::{DecryptFailMode, UnavailableType};
 use whatsapp_rust::types::message::EditAttribute;
+use whatsapp_rust::types::message::EncMediaType;
 use whatsapp_rust::types::presence::{ChatActivity, PresenceStatus, ReceiptType};
 use whatsapp_rust::wacore::download::{Downloadable, MediaType};
 use whatsapp_rust::wacore::iq::contacts::ProfilePictureLookup;
@@ -160,13 +161,22 @@ fn describe(message: &wa::Message) -> Option<String> {
         "Contact"
     } else if m.poll_creation_message.is_set() || m.poll_creation_message_v2.is_set() || m.poll_creation_message_v3.is_set() {
         "Poll"
+    } else if message.is_view_once() {
+        "Message"
     } else {
         return None;
     };
+    if message.is_view_once() {
+        return Some(view_once(kind));
+    }
     Some(match message.get_caption() {
         Some(caption) if !caption.is_empty() => format!("{kind}: {caption}"),
         _ => kind.to_owned(),
     })
+}
+
+fn view_once(kind: &str) -> String {
+    format!("View once {}", kind.to_lowercase())
 }
 
 /// The encoded message, unless it is plain text or meant to be seen only once.
@@ -181,7 +191,7 @@ fn whole(m: &Msg) -> Option<wa::Message> {
     const KINDS: [&str; 9] = ["Photo", "Video", "Voice message", "Audio", "Document", "Sticker", "Location", "Contact", "Poll"];
     match &m.media {
         Some(bytes) => codec::message_decode(bytes).ok(),
-        None if m.status >= store::CALL || m.text == WAITING => None,
+        None if m.status >= store::CALL || m.text == WAITING || store::VIEW_ONCE.contains(&m.text.as_str()) => None,
         None if KINDS.iter().any(|k| m.text.strip_prefix(k).is_some_and(|rest| rest.is_empty() || rest.starts_with(": "))) => None,
         None => Some(wa::Message::text(&m.text)),
     }
@@ -521,7 +531,19 @@ impl Wa {
             // Messages recovered from the phone skip the hook and only arrive here.
             Event::Messages(batch) if !batch.hook_committed => self.save(&batch.messages)?,
             Event::UndecryptableMessage(m) if m.decrypt_fail_mode == DecryptFailMode::Show => {
-                self.store.write(|tx| incoming(tx, &m.info, WAITING.into(), None))?;
+                let text = if m.unavailable_type == UnavailableType::ViewOnce {
+                    // WhatsApp keeps these from linked devices, and does not always say what they are.
+                    view_once(match m.info.media_type {
+                        Some(EncMediaType::Image) => "Photo",
+                        Some(EncMediaType::Video) => "Video",
+                        Some(EncMediaType::Ptt) => "Voice message",
+                        Some(EncMediaType::Audio) => "Audio",
+                        _ => "Message",
+                    })
+                } else {
+                    WAITING.into()
+                };
+                self.store.write(|tx| incoming(tx, &m.info, text, None))?;
             }
             Event::HistorySync(sync) => history(&self.store, sync)?,
             Event::ContactUpdate(c) => {
@@ -1307,5 +1329,11 @@ mod tests {
         image.view_once = Some(true);
         once.image_message = Some(image).into();
         assert!(keep_bytes(&once).is_none(), "a view-once picture must not be kept");
+        assert_eq!(describe(&once).as_deref(), Some("View once photo"));
+        for kind in ["Photo", "Video", "Voice message", "Audio", "Message"] {
+            let text = view_once(kind);
+            assert!(store::VIEW_ONCE.contains(&text.as_str()));
+            assert!(whole(&Msg { text, status: store::SENT, ..Default::default() }).is_none(), "nothing to forward");
+        }
     }
 }

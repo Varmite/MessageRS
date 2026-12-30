@@ -91,6 +91,15 @@ fn canonical(c: &Connection, jid: &str) -> Result<String> {
     Ok(c.query_row("SELECT pn FROM lids WHERE lid=?1", [jid], |r| r.get(0)).optional()?.unwrap_or_else(|| jid.to_owned()))
 }
 
+fn read_until(c: &Connection, chat: &str, ts: i64) -> Result<bool> {
+    let chat = canonical(c, chat)?;
+    c.execute(
+        "UPDATE chats SET unread=min(unread,(SELECT count(*) FROM messages WHERE chat=?1 AND from_me=0 AND status<>11 AND ts>?2)) WHERE jid=?1 AND unread>0",
+        params![chat, ts],
+    )?;
+    Ok(c.query_row("SELECT unread=0 FROM chats WHERE jid=?1", [&chat], |r| r.get(0)).optional()?.unwrap_or(false))
+}
+
 /// Writes that belong in one transaction.
 pub struct Tx<'a>(rusqlite::Transaction<'a>);
 
@@ -124,6 +133,10 @@ impl Tx<'_> {
         Ok(())
     }
 
+    pub fn read_until(&self, chat: &str, ts: i64) -> Result<bool> {
+        read_until(&self.0, chat, ts)
+    }
+
     pub fn touch_chat(&self, wire: &str, name: Option<&str>, ts: i64, unread: i64) -> Result<()> {
         self.0.execute(
             "INSERT INTO chats VALUES (?1,?2,?3,?4,?5) ON CONFLICT(jid) DO UPDATE SET
@@ -141,6 +154,11 @@ impl Tx<'_> {
             params![canonical(&self.0, wire)?, m.id, m.sender, m.from_me, m.ts, m.text, m.status, WAITING, m.media],
         )?;
         Ok(n > 0)
+    }
+
+    /// Received messages carry the server's time. With a clock that is behind, an answer would land above what it answers.
+    pub fn time_to_send(&self, chat: &str, now: i64) -> Result<i64> {
+        self.0.query_row("SELECT max(?2,coalesce(max(ts),0)) FROM messages WHERE chat=?1", params![canonical(&self.0, chat)?, now], |r| r.get(0))
     }
 
     /// `sender` is empty for this account. An empty emoji takes the reaction back.
@@ -324,10 +342,20 @@ impl Store {
         ids.iter().try_for_each(|id| self.set_status(&chat, id, status))
     }
 
-    pub fn clear_unread(&self, chat: &str) -> Result<()> {
+    /// Another device read this chat up to `ts`. What came later stays unread. Returns whether nothing is unread now.
+    pub fn read_until(&self, chat: &str, ts: i64) -> Result<bool> {
+        read_until(&self.db(), chat, ts)
+    }
+
+    /// Another device read these messages, and with them everything before.
+    pub fn read_elsewhere(&self, chat: &str, ids: &[String], or_else: i64) -> Result<bool> {
         let db = self.db();
-        db.execute("UPDATE chats SET unread=0 WHERE jid=?1", [canonical(&db, chat)?])?;
-        Ok(())
+        let chat = canonical(&db, chat)?;
+        let mut last = None;
+        for id in ids {
+            last = last.max(db.query_row("SELECT ts FROM messages WHERE chat=?1 AND id=?2", [&chat, id], |r| r.get(0)).optional()?);
+        }
+        read_until(&db, &chat, last.unwrap_or(or_else))
     }
 
     pub fn take_unread(&self, chat: &str) -> Result<Option<Unread>> {
@@ -638,6 +666,53 @@ mod tests {
         assert_eq!(s.chats("").unwrap().len(), 1);
         s.use_account("someone else").unwrap();
         assert!(s.chats("").unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_answer_comes_after_what_it_answers() {
+        let s = store();
+        s.write(|tx| {
+            tx.add_message(PN, &msg("question", false, 100, "?"))?;
+            // The clock here is 4 seconds behind.
+            let ts = tx.time_to_send(PN, 96)?;
+            tx.add_message(PN, &msg("answer", true, ts, "!"))?;
+            assert_eq!(tx.time_to_send(PN, 130)?, 130);
+            Ok(())
+        })
+        .unwrap();
+        let ids: Vec<_> = s.messages(PN, 9, "").unwrap().into_iter().map(|m| m.id).collect();
+        assert_eq!(ids, ["question", "answer"]);
+    }
+
+    #[test]
+    fn reading_on_the_phone_counts_here() {
+        let s = store();
+        let unread = || s.chats("").unwrap()[0].unread;
+        let receive = |id: &str, ts| {
+            s.write(|tx| {
+                tx.add_message(PN, &msg(id, false, ts, id))?;
+                tx.touch_chat(PN, None, ts, 1)
+            })
+            .unwrap()
+        };
+        (1..=4).for_each(|ts| receive(&ts.to_string(), ts * 10));
+        // The phone names a message, under the person's other address.
+        s.write(|tx| tx.link(LID, PN)).unwrap();
+        assert!(!s.read_elsewhere(LID, &["2".into()], 99).unwrap());
+        assert_eq!(unread(), 2, "newer messages stay unread");
+        assert!(!s.read_until(PN, 15).unwrap());
+        assert_eq!(unread(), 2, "an old mark arriving late changes nothing");
+        assert!(s.read_until(PN, 40).unwrap());
+        assert_eq!(unread(), 0);
+        receive("5", 50);
+        assert!(s.read_elsewhere(PN, &["unknown".into()], 50).unwrap());
+        s.write(|tx| {
+            tx.add_message(PN, &Msg { status: CALL, ..msg("call", false, 60, "Missed call") })?;
+            tx.touch_chat(PN, None, 60, 1)
+        })
+        .unwrap();
+        assert!(!s.read_until(PN, 55).unwrap(), "a call missed later");
+        assert!(!s.read_until("nobody@s.whatsapp.net", 50).unwrap());
     }
 
     #[test]

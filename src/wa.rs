@@ -11,10 +11,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 use whatsapp_rust::download::DownloadLimits;
+use whatsapp_rust::features::PresencePolicy;
 use whatsapp_rust::prelude::*;
 use whatsapp_rust::types::events::DecryptFailMode;
 use whatsapp_rust::types::message::EditAttribute;
-use whatsapp_rust::types::presence::{ChatActivity, ReceiptType};
+use whatsapp_rust::types::presence::{ChatActivity, PresenceStatus, ReceiptType};
 use whatsapp_rust::wacore::download::{Downloadable, MediaType};
 use whatsapp_rust::wacore::iq::contacts::ProfilePictureLookup;
 use whatsapp_rust::wacore::net::HttpRequest;
@@ -74,6 +75,15 @@ pub struct Row {
     pub forwarded: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Presence {
+    Online,
+    /// The time in Unix seconds.
+    Seen(i64),
+    /// Offline, without saying since when.
+    Hidden,
+}
+
 /// How long someone counts as typing without word from their phone.
 const TYPING: Duration = Duration::from_secs(20);
 /// The server deletes files after some weeks. Older ones are uploaded anew when forwarded.
@@ -107,6 +117,10 @@ pub struct Wa {
     files: Mutex<HashMap<PathBuf, bool>>,
     /// Who is typing or recording, by chat and person.
     typing: Mutex<HashMap<(String, String), (ChatActivity, Instant)>>,
+    /// Who is online, and otherwise when they were last, for those who share it.
+    presence: Mutex<HashMap<String, Presence>>,
+    /// Whether others were told that this account is online, and when. `None` after connecting.
+    announced: Mutex<Option<(bool, Instant)>>,
     /// Something to tell the user that no message on screen can show.
     notice: Mutex<Option<String>>,
     /// What the user sees right now, which needs no notification.
@@ -223,6 +237,10 @@ fn incoming(tx: &store::Tx, info: &MessageInfo, text: String, media: Option<Vec<
         tx.add_message(&chat, &Msg { id: info.id.to_string(), sender, from_me: src.is_from_me, ts, text, status: store::SENT, media, ..Default::default() })?;
     if new {
         tx.touch_chat(&chat, None, ts, !src.is_from_me as i64)?;
+        if src.is_from_me {
+            // Whoever answers on the phone has read what came before.
+            tx.read_until(&chat, ts)?;
+        }
     }
     Ok(new)
 }
@@ -368,6 +386,8 @@ impl Wa {
             new_avatars: Mutex::default(),
             files: Mutex::default(),
             typing: Mutex::default(),
+            presence: Mutex::default(),
+            announced: Mutex::default(),
             notice: Mutex::default(),
             viewing: Mutex::default(),
             wanted: Mutex::default(),
@@ -420,6 +440,8 @@ impl Wa {
         let bot = Bot::builder()
             .with_backend(SqliteStore::open(&session.to_string_lossy()).await?)
             .with_device_props(whatsapp_rust::wacore::store::DevicePropsOverride::new().with_os("MessageRS"))
+            // The library would show this account as online for as long as the app runs, even from the tray.
+            .with_presence_policy(PresencePolicy::Manual)
             .with_inbound_durability_hook(SaveFirst(self.clone()))
             .with_event_handler(Forward(Mutex::new(events.clone())))
             .build()
@@ -463,6 +485,14 @@ impl Wa {
         Ok(())
     }
 
+    /// Takes back the notification of a chat that was read on another device.
+    fn seen_elsewhere(&self, chat: &str, all: bool) -> rusqlite::Result<()> {
+        if all {
+            notify::hide(&self.store.canonical(chat)?);
+        }
+        Ok(())
+    }
+
     fn on_event(self: &Arc<Self>, event: &Event) -> Result<(), Error> {
         match event {
             Event::PairingQrCode(qr) => self.set_status(Status::Qr(qr.code.clone())),
@@ -479,6 +509,7 @@ impl Wa {
             Event::PairError(e) => self.set_status(Status::Error(format!("Linking failed: {}", e.error))),
             Event::ClientOutdated(_) => self.set_status(Status::Error("WhatsApp no longer accepts this version of MessageRS.".into())),
             Event::Connected(_) => {
+                *self.announced.lock().unwrap() = None;
                 self.set_status(Status::Online);
                 self.rt.spawn(self.clone().load_groups());
             }
@@ -508,6 +539,18 @@ impl Wa {
             Event::IncomingCall(call) => self.on_call(call)?,
             Event::MissedCall(missed) => self.on_missed(missed)?,
             Event::CallEndedElsewhere(call) => self.end_by_id(&call.call_id, "Answered on another device"),
+            Event::Presence(p) => {
+                let now = match p.status {
+                    PresenceStatus::Available => Presence::Online,
+                    _ => match p.last_seen {
+                        Some(at) => Presence::Seen(at.as_secs()),
+                        None => Presence::Hidden,
+                    },
+                };
+                self.presence.lock().unwrap().insert(self.store.canonical(&p.from.to_non_ad_string())?, now);
+                self.ctx.request_repaint();
+                return Ok(());
+            }
             Event::ChatPresence(p) => {
                 let key = (self.store.canonical(&p.source.chat.to_non_ad_string())?, p.source.sender.to_non_ad_string());
                 if !p.source.is_from_me {
@@ -521,6 +564,12 @@ impl Wa {
             }
             Event::DeleteMessageForMeUpdate(d) => {
                 self.store.write(|tx| tx.hide(&d.chat_jid.to_non_ad_string(), &d.message_id))?;
+            }
+            // Also tells what was read while this device was offline.
+            Event::MarkChatAsReadUpdate(m) => {
+                let Some(at) = m.action_timestamp.filter(|_| m.action.read == Some(true)) else { return Ok(()) };
+                let chat = m.jid.to_non_ad_string();
+                self.seen_elsewhere(&chat, self.store.read_until(&chat, at.as_secs())?)?;
             }
             Event::MuteUpdate(m) => {
                 let until = match (m.action.muted, m.action.mute_end_timestamp) {
@@ -543,8 +592,8 @@ impl Wa {
                 let chat = r.source.chat.to_non_ad_string();
                 let ids: Vec<String> = r.message_ids.iter().map(|id| id.to_string()).collect();
                 match r.r#type {
-                    ReceiptType::ReadSelf => self.store.clear_unread(&chat)?,
-                    ReceiptType::Read if r.source.is_from_me => self.store.clear_unread(&chat)?,
+                    ReceiptType::ReadSelf => self.seen_elsewhere(&chat, self.store.read_elsewhere(&chat, &ids, r.timestamp.as_secs())?)?,
+                    ReceiptType::Read if r.source.is_from_me => self.seen_elsewhere(&chat, self.store.read_elsewhere(&chat, &ids, r.timestamp.as_secs())?)?,
                     _ if r.source.is_from_me => return Ok(()),
                     ReceiptType::Delivered => self.store.receipt(&chat, &ids, store::DELIVERED)?,
                     ReceiptType::Read | ReceiptType::Played => self.store.receipt(&chat, &ids, READ)?,
@@ -727,16 +776,56 @@ impl Wa {
         }
     }
 
-    /// Asks to hear when this person types.
-    pub fn watch_typing(&self, chat: &str) {
+    /// Shows others that this account is online while `here`. The phone keeps quiet for that long, so this must end when the user leaves.
+    pub fn announce_presence(self: &Arc<Self>, here: bool) {
+        /// Fails until the server has told the name of a new account.
+        const RETRY: Duration = Duration::from_secs(5);
+        let Some(client) = self.client().filter(|_| self.status() == Status::Online) else { return };
+        let mut announced = self.announced.lock().unwrap();
+        if announced.is_some_and(|(told, _)| told == here) {
+            return;
+        }
+        *announced = Some((here, Instant::now()));
+        drop(announced);
+        // Others are heard of only while online.
+        self.presence.lock().unwrap().clear();
+        let this = self.clone();
+        self.rt.spawn(async move {
+            let status = if here { PresenceStatus::Available } else { PresenceStatus::Unavailable };
+            if let Err(e) = client.presence().set(status).await {
+                eprintln!("could not tell others about being online: {e}");
+                tokio::time::sleep(RETRY).await;
+                *this.announced.lock().unwrap() = None;
+                this.ctx.request_repaint();
+            } else if here && let Some(open) = this.viewing.lock().unwrap().chat.clone() {
+                this.watch_person(&open);
+            }
+        });
+    }
+
+    pub fn presence(&self, jid: &str) -> Option<Presence> {
+        self.presence.lock().unwrap().get(jid).copied()
+    }
+
+    /// Asks to hear when this person is online or types.
+    pub fn watch_person(&self, chat: &str) {
         let (Some(client), Ok(jid)) = (self.client(), chat.parse::<Jid>()) else { return };
         if self.status() == Status::Online && !store::is_group(chat) {
             self.rt.spawn(async move {
                 if let Err(e) = client.presence().subscribe(&jid).await {
-                    eprintln!("could not watch for typing: {e}");
+                    eprintln!("could not ask who is online: {e}");
                 }
             });
         }
+    }
+
+    /// Who is typing or recording in this chat, with the address their photo has.
+    pub fn typers(&self, chat: &str) -> Vec<(String, ChatActivity)> {
+        let typing = self.typing.lock().unwrap();
+        let here = typing.iter().filter(|((c, _), (_, since))| c == chat && since.elapsed() < TYPING);
+        let mut all: Vec<_> = here.map(|((_, person), (activity, _))| (self.store.canonical(person).unwrap_or_else(|_| person.clone()), *activity)).collect();
+        all.sort_by(|a, b| a.0.cmp(&b.0));
+        all
     }
 
     /// Who is typing in each chat right now, in words.
@@ -832,11 +921,9 @@ impl Wa {
     /// Shows the message at once, then sends it.
     fn queue(self: &Arc<Self>, client: &Arc<Client>, chat: &str, message: wa::Message) -> Result<(), Error> {
         let id = client.generate_message_id();
-        let ts = now().as_secs() as i64;
-        let msg = Msg {
+        let mut msg = Msg {
             id: id.to_string(),
             from_me: true,
-            ts,
             text: describe(&message).unwrap_or_default(),
             status: store::PENDING,
             media: keep_bytes(&message),
@@ -844,8 +931,9 @@ impl Wa {
         };
         let wire = self.store.wire(chat)?;
         self.store.write(|tx| {
+            msg.ts = tx.time_to_send(chat, now().as_secs() as i64)?;
             tx.add_message(chat, &msg)?;
-            tx.touch_chat(&wire, None, ts, 0)
+            tx.touch_chat(&wire, None, msg.ts, 0)
         })?;
         self.changed();
         self.rt.spawn(self.clone().deliver(client.clone(), chat.to_owned(), id, message));

@@ -21,6 +21,9 @@ LZMAUseSeparateProcess=yes
 LZMANumBlockThreads=8
 WizardStyle=modern
 
+; An app that stays in the tray does not go away when asked to close.
+CloseApplications=force
+
 [Tasks]
 Name: desktopicon; Description: "{cm:CreateDesktopIcon}"; Flags: unchecked
 
@@ -39,6 +42,9 @@ Name: "{autodesktop}\MessageRS"; Filename: "{app}\MessageRS.exe"; Tasks: desktop
 
 [Run]
 Filename: "{app}\MessageRS.exe"; Description: "{cm:LaunchProgram,MessageRS}"; Flags: nowait postinstall skipifsilent
+
+[UninstallRun]
+Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM MessageRS.exe"; Flags: runhidden; RunOnceId: "Quit"
 
 [Code]
 // The app names itself in /RELAUNCH when it updates. This also runs when the update failed.

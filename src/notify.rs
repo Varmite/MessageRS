@@ -2,7 +2,6 @@
 use crate::sound::{self, Slot};
 use crate::wa::{Error, Wa};
 use crate::{settings, store};
-use eframe::egui::ViewportCommand;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -90,9 +89,7 @@ impl Wa {
     /// Brings the window forward with this chat open.
     fn show_chat(&self, chat: &str) {
         *self.wanted.lock().unwrap() = Some(chat.to_owned());
-        self.ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
-        self.ctx.send_viewport_cmd(ViewportCommand::Focus);
-        self.ctx.request_repaint();
+        crate::tray::show(&self.ctx);
     }
 }
 

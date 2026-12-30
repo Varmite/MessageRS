@@ -11,8 +11,10 @@ mod player;
 mod profile;
 mod settings;
 mod sound;
+mod squircle;
 mod store;
 mod theme;
+mod tray;
 mod update;
 mod viewer;
 mod wa;
@@ -28,7 +30,7 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 use store::{Chat, Msg, Store};
 use theme::c;
-use wa::{Fetch, Outgoing, Row, Status, Wa};
+use wa::{Fetch, Outgoing, Presence, Row, Status, Wa};
 use whatsapp_rust::types::presence::ChatActivity;
 
 const ROW: f32 = 70.0;
@@ -108,6 +110,8 @@ struct App {
     /// Search inside the open chat, while its box is showing.
     find: Option<String>,
     error: Option<String>,
+    /// The setting this follows, and the icon while there is one.
+    tray: (bool, Option<tray::Tray>),
     /// Held for the life of the process: two copies would corrupt the encryption session.
     _lock: std::fs::File,
 }
@@ -136,7 +140,12 @@ impl App {
         let dir = data_dir().ok_or("No folder for app data")?;
         std::fs::create_dir_all(&dir)?;
         let lock = std::fs::File::create(dir.join("lock"))?;
-        lock.try_lock().map_err(|_| "MessageRS is already running")?;
+        if lock.try_lock().is_err() {
+            tray::show_running(&dir);
+            return Err("MessageRS is already running".into());
+        }
+        tray::listen(&dir, &cc.egui_ctx);
+        cc.egui_ctx.add_plugin(squircle::Squircles);
         style(&cc.egui_ctx);
         settings::get().apply(&cc.egui_ctx);
         notify::register(&dir);
@@ -185,6 +194,7 @@ impl App {
             focus_composer: false,
             find: None,
             error: None,
+            tray: (false, None),
             _lock: lock,
         })
     }
@@ -238,7 +248,7 @@ impl App {
             return;
         }
         self.stop_typing();
-        self.wa.watch_typing(&jid);
+        self.wa.watch_person(&jid);
         self.open = Some(jid);
         self.limit = PAGE;
         self.focus_composer = true;
@@ -461,7 +471,11 @@ impl App {
                         ui.label(RichText::new(&title).font(bold(16.0)));
                         let (note, color) = match self.wa.typing().remove(jid) {
                             Some(typing) => (typing, c().accent),
-                            None => (store::fallback_name(jid), c().muted),
+                            None => match self.wa.presence(jid) {
+                                Some(Presence::Online) => ("online".into(), c().accent),
+                                Some(Presence::Seen(at)) => (last_seen(at), c().muted),
+                                _ => (store::fallback_name(jid), c().muted),
+                            },
                         };
                         ui.label(RichText::new(note).size(12.5).color(color));
                     });
@@ -662,6 +676,20 @@ impl App {
                     self.wa.drop_job(job.id);
                 }
             }
+            // Not while searching, where the newest messages may be missing.
+            let typers = if self.find.is_none() { self.wa.typers(jid) } else { vec![] };
+            // Each new bubble grows out of nothing, and pushes the others up smoothly.
+            let shown = ui.ctx().animate_bool_with_time(egui::Id::unique(("typing", jid)), !typers.is_empty(), 0.2);
+            for (person, activity) in typers.iter().take(3) {
+                let mut place = ui.available_rect_before_wrap();
+                if store::is_group(jid) {
+                    place.min.x += PHOTO + 8.0;
+                    let center = pos2(place.left() - PHOTO / 2.0 - 8.0, place.top() + PHOTO / 2.0);
+                    let name = self.store.name(person).unwrap_or_default();
+                    avatar(ui, center, PHOTO / 2.0 * shown, &name, person, self.photo(person));
+                }
+                typing_bubble(ui, place.min, *activity, shown);
+            }
             ui.add_space(16.0);
         });
         self.heights.1 = heights;
@@ -798,8 +826,6 @@ impl eframe::App for App {
             }
             return;
         }
-        let viewing = notify::Viewing { focused: ui.input(|i| i.focused), chat: self.open.clone() };
-        *self.wa.viewing.lock().unwrap() = viewing;
         let wanted = self.wa.wanted.lock().unwrap().take();
         if let Some(jid) = wanted.filter(|jid| self.open.as_ref() != Some(jid)) {
             self.close_viewer();
@@ -850,6 +876,36 @@ impl eframe::App for App {
             && let Err(e) = self.wa.mark_read(open)
         {
             self.error = Some(e.to_string());
+        }
+    }
+
+    /// Runs before every frame, and also while the window is hidden.
+    fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        let viewing = notify::Viewing { focused: ctx.input(|i| i.focused) && !tray::hidden(), chat: self.open.clone() };
+        self.wa.announce_presence(viewing.focused);
+        *self.wa.viewing.lock().unwrap() = viewing;
+        if tray::quit_chosen() {
+            // The window closes one frame after it was told to.
+            ctx.request_repaint();
+        }
+        let settings = settings::get();
+        if settings.tray != self.tray.0 {
+            self.tray = (settings.tray, if settings.tray { tray::icon(ctx) } else { None });
+        }
+        if ctx.input(|i| i.viewport().close_requested()) && self.tray.1.is_some() && !tray::quitting() {
+            // Nothing may keep listening or playing once the window is gone.
+            self.wa.hang_up();
+            self.recorder = None;
+            self.close_viewer();
+            self.stop_typing();
+            // Windows may shut down before the app is ever quit.
+            settings::save(|s| (s.window, s.maximized) = self.window);
+            tray::hide(ctx);
+        }
+        let ringing = self.wa.call().is_some_and(|call| matches!(call.phase, call::Phase::Incoming));
+        if tray::hidden() && ringing && !settings.notify {
+            // No notification offers to answer.
+            tray::show(ctx);
         }
     }
 
@@ -930,6 +986,13 @@ fn local(ts: i64) -> (Date, String) {
 
 fn local_time(ts: i64, format: &str) -> String {
     Timestamp::from_second(ts).unwrap_or_default().to_zoned_datetime(TimeZone::system()).strftime(format).to_string()
+}
+
+fn last_seen(at: i64) -> String {
+    let (date, time) = local(at);
+    let day = day_label(date);
+    let day = if matches!(day.as_str(), "Today" | "Yesterday") { day.to_lowercase() } else { day.trim().to_owned() };
+    format!("last seen {day} at {time}")
 }
 
 fn day_label(date: Date) -> String {
@@ -1416,6 +1479,36 @@ fn tally(reactions: &[store::Reaction]) -> Vec<(&str, usize, bool, String)> {
         }
     }
     out
+}
+
+fn typing_bubble(ui: &mut egui::Ui, at: egui::Pos2, activity: ChatActivity, shown: f32) {
+    let recording = activity == ChatActivity::RecordingAudio;
+    let full = vec2(if recording { 88.0 } else { 64.0 }, 38.0);
+    let (row, response) = ui.allocate_exact_size(vec2(ui.available_width(), full.y * shown), Sense::hover());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, if recording { "Recording a voice message" } else { "Typing" }));
+    if !ui.is_rect_visible(row) {
+        return;
+    }
+    let rect = egui::Rect::from_min_size(at, full * shown);
+    ui.painter().rect(rect, 14.0 * shown, c().panel, egui::Stroke::new(1.0, c().line), egui::StrokeKind::Inside);
+    if recording {
+        ui.painter().text(
+            rect.left_center() + vec2(22.0, 0.0) * shown,
+            Align2::CENTER_CENTER,
+            icons::MICROPHONE,
+            FontId::proportional(17.0 * shown),
+            c().accent,
+        );
+    }
+    let time = ui.input(|i| i.time) as f32;
+    for i in 0..3 {
+        // One after the other, each dot rises and brightens, and then all rest for a moment.
+        let phase = (time / 1.3 - i as f32 * 0.13).rem_euclid(1.0);
+        let up = if phase < 0.45 { (phase / 0.45 * std::f32::consts::PI).sin() } else { 0.0 };
+        let center = rect.right_center() + vec2(-42.0 + 10.0 * i as f32, 2.5 - 5.0 * up) * shown;
+        ui.painter().circle_filled(center, 3.5 * shown, c().muted.gamma_multiply(0.45 + 0.55 * up));
+    }
+    ui.ctx().request_repaint_after(Duration::from_millis(16));
 }
 
 fn bubble(ui: &mut egui::Ui, row: &Row, time: &str, show_sender: bool, view: &View) -> Option<Click> {

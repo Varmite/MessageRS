@@ -1,6 +1,6 @@
 [package]
 name = "messagers"
-version = "1.1.4"
+version = "1.1.5"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/Varmite/MessageRS"
@@ -26,7 +26,8 @@ ureq = { version = "3", default-features = false, features = ["rustls-no-provide
 whatsapp-rust = { version = "0.9", features = ["voip"] }
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62", features = ["Data_Xml_Dom", "Foundation", "UI_Notifications", "Win32_Foundation", "Win32_System_Registry", "Win32_UI_Shell"] }
+tray-icon = { version = "0.27", default-features = false }
+windows = { version = "0.62", features = ["Data_Xml_Dom", "Foundation", "UI_Notifications", "Win32_Foundation", "Win32_Security", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 # Unoptimized drawing and cryptography are too slow to use, even while developing.
 [profile.dev]

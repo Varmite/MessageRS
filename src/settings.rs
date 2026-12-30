@@ -31,6 +31,8 @@ pub struct Settings {
     pub message: String,
     pub ring: String,
     pub end: String,
+    /// Whether closing the window leaves the app running in the tray.
+    pub tray: bool,
     /// Width and height of the window when it is not maximized.
     pub window: [f32; 2],
     pub maximized: bool,
@@ -46,6 +48,7 @@ impl Settings {
         message: String::new(),
         ring: String::new(),
         end: String::new(),
+        tray: true,
         window: [1100.0, 740.0],
         maximized: false,
     };
@@ -72,6 +75,7 @@ impl Settings {
             message: text("message", new.message),
             ring: text("ring", new.ring),
             end: text("end", new.end),
+            tray: json["tray"].as_bool().unwrap_or(new.tray),
             window: [0, 1].map(|i| json["window"][i].as_f64().filter(|side| (100.0..=20_000.0).contains(side)).map_or(new.window[i], |side| side as f32)),
             maximized: json["maximized"].as_bool().unwrap_or(false),
         }
@@ -86,7 +90,7 @@ impl Settings {
         json!({
             "mode": mode, "accent": theme::ACCENTS[self.accent], "zoom": self.zoom, "notify": self.notify, "preview": self.preview,
             "message": self.message, "ring": self.ring, "end": self.end,
-            "window": self.window, "maximized": self.maximized,
+            "tray": self.tray, "window": self.window, "maximized": self.maximized,
         })
     }
 
@@ -279,6 +283,18 @@ impl App {
                 *next = Some(Dialog::Profile(own));
             }
         });
+        if cfg!(windows) {
+            heading(ui, "Closing the window");
+            let mut tray = get().tray;
+            ui.spacing_mut().icon_width = 20.0;
+            ui.spacing_mut().icon_width_inner = 12.0;
+            if ui.checkbox(&mut tray, "Keep running in the tray").changed() {
+                change(ui.ctx(), |s| s.tray = tray);
+            }
+            let note =
+                if tray { "Messages and calls still arrive. To quit, right-click the icon next to the clock." } else { "Closing the window quits MessageRS." };
+            ui.label(RichText::new(note).size(13.0).color(c().muted));
+        }
         let ffmpeg = self.ffmpeg.state();
         if ffmpeg != ffmpeg::State::Installed {
             ui.add_space(16.0);
@@ -345,7 +361,7 @@ mod tests {
     #[test]
     fn settings_survive_a_restart_and_damage() {
         let mut changed = Settings::new();
-        (changed.window, changed.maximized) = ([1500.5, 900.0], true);
+        (changed.window, changed.maximized, changed.tray) = ([1500.5, 900.0], true, false);
         (changed.mode, changed.accent, changed.zoom, changed.preview) = (Mode::Light, 2, 125, false);
         *changed.sound(Slot::Ring) = String::new();
         assert_eq!(Settings::read(&changed.json()), changed);

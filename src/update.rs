@@ -105,7 +105,7 @@ impl Updates {
     /// Closes the window. [`finish`] does the rest.
     pub fn restart(&self) {
         *PENDING.lock().unwrap() = Some(self.setup.clone());
-        self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        crate::tray::quit(&self.ctx);
     }
 }
 

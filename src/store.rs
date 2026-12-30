@@ -6,6 +6,10 @@ use std::sync::{Mutex, MutexGuard};
 
 /// How messages that can be seen only once are described. Their content is never kept.
 pub const VIEW_ONCE: [&str; 5] = ["View once photo", "View once video", "View once voice message", "View once audio", "View once message"];
+/// Everyone's statuses are kept as the messages of this chat, which is never listed.
+pub const STATUS: &str = "status@broadcast";
+/// How long a status lasts, in seconds.
+pub const STATUS_LIFE: i64 = 24 * 3600;
 pub const WAITING: &str = "Waiting for this message. Open WhatsApp on your phone.";
 
 pub const FAILED: i64 = -1;
@@ -34,6 +38,7 @@ pub struct Msg {
     /// The encoded message, kept when it is more than plain text.
     pub media: Option<Vec<u8>>,
     pub reactions: Vec<Reaction>,
+    pub edited: bool,
 }
 
 #[derive(Clone)]
@@ -43,7 +48,7 @@ pub struct Reaction {
     pub from_me: bool,
 }
 
-/// Who asks to delete a message for everyone.
+/// Who asks to edit a message, or to delete it for everyone.
 pub enum Revoker<'a> {
     Me,
     /// The author, which has to be checked.
@@ -173,6 +178,27 @@ impl Tx<'_> {
         Ok(())
     }
 
+    /// Gives a message the text and content that `new` makes of the old ones, if `by` wrote it and no later edit is known.
+    pub fn edit(&self, chat: &str, id: &str, by: Revoker, at: i64, new: impl FnOnce(&Msg) -> Option<(String, Option<Vec<u8>>)>) -> Result<()> {
+        let c = &self.0;
+        let chat = canonical(c, chat)?;
+        let old = c
+            .query_row("SELECT from_me,sender,text,media,status FROM messages WHERE chat=?1 AND id=?2 AND status<9 AND edited<?3", params![chat, id, at], |r| {
+                Ok(Msg { from_me: r.get(0)?, sender: r.get(1)?, text: r.get(2)?, media: r.get(3)?, status: r.get(4)?, ..Default::default() })
+            })
+            .optional()?;
+        let Some(old) = old else { return Ok(()) };
+        let allowed = match by {
+            Revoker::Me => old.from_me,
+            Revoker::Person(who) => !old.from_me && (!is_group(&chat) && chat != STATUS || canonical(c, who)? == canonical(c, &old.sender)?),
+            Revoker::Admin => false,
+        };
+        if let Some((text, media)) = new(&old).filter(|_| allowed) {
+            c.execute("UPDATE messages SET text=?3, media=?4, edited=?5 WHERE chat=?1 AND id=?2", params![chat, id, text, media, at])?;
+        }
+        Ok(())
+    }
+
     /// Deletes a message for everyone, if `by` has the right to.
     pub fn revoke(&self, chat: &str, id: &str, by: Revoker) -> Result<()> {
         let c = &self.0;
@@ -182,11 +208,13 @@ impl Tx<'_> {
         let Some((from_me, sender)) = author else { return Ok(()) };
         let (allowed, note) = match by {
             Revoker::Me => (from_me, "You deleted this message"),
-            Revoker::Person(who) => (!from_me && (!is_group(&chat) || canonical(c, who)? == canonical(c, &sender)?), "This message was deleted"),
+            Revoker::Person(who) => {
+                (!from_me && (!is_group(&chat) && chat != STATUS || canonical(c, who)? == canonical(c, &sender)?), "This message was deleted")
+            }
             Revoker::Admin => (is_group(&chat), "An admin deleted this message"),
         };
         if allowed {
-            c.execute("UPDATE messages SET text=?3, status=?4, media=NULL WHERE chat=?1 AND id=?2", params![chat, id, note, DELETED])?;
+            c.execute("UPDATE messages SET text=?3, status=?4, media=NULL, edited=0 WHERE chat=?1 AND id=?2", params![chat, id, note, DELETED])?;
             c.execute("DELETE FROM reactions WHERE chat=?1 AND id=?2", [&chat, id])?;
         }
         Ok(())
@@ -251,6 +279,10 @@ impl Store {
         if c.prepare("SELECT media FROM messages").is_err() {
             c.execute_batch("ALTER TABLE messages ADD COLUMN media BLOB")?;
         }
+        // Databases made before 1.1.8 lack this one. It holds the time of the last edit in milliseconds.
+        if c.prepare("SELECT edited FROM messages").is_err() {
+            c.execute_batch("ALTER TABLE messages ADD COLUMN edited INTEGER NOT NULL DEFAULT 0")?;
+        }
         Ok(Self(Mutex::new(c)))
     }
 
@@ -279,6 +311,39 @@ impl Store {
             }
             Ok(switched)
         })
+    }
+
+    /// The statuses that can still be watched, oldest first. Those with the status `READ` were watched, or by someone else when they are own.
+    pub fn statuses(&self, now: i64) -> Result<Vec<Msg>> {
+        const MOST: usize = 2000;
+        let mut all = self.messages(STATUS, MOST, "")?;
+        all.retain(|m| m.ts > now - STATUS_LIFE && m.status < CALL && m.text != WAITING);
+        Ok(all)
+    }
+
+    /// Notes that statuses of others were watched.
+    pub fn watched(&self, ids: &[String]) -> Result<()> {
+        let db = self.db();
+        ids.iter().try_for_each(|id| {
+            db.execute("UPDATE messages SET status=?3 WHERE chat=?1 AND id=?2 AND from_me=0 AND status<?3", params![STATUS, id, READ]).map(drop)
+        })
+    }
+
+    /// Forgets the statuses whose time is over, and returns them.
+    pub fn end_statuses(&self, now: i64) -> Result<Vec<Msg>> {
+        let mut old = self.messages(STATUS, usize::MAX >> 1, "")?;
+        old.retain(|m| m.ts <= now - STATUS_LIFE);
+        let db = self.db();
+        for table in ["messages", "reactions"] {
+            let mut delete = db.prepare(&format!("DELETE FROM {table} WHERE chat=?1 AND id=?2"))?;
+            old.iter().try_for_each(|m| delete.execute([STATUS, &m.id]).map(drop))?;
+        }
+        Ok(old)
+    }
+
+    /// The people saved as contacts.
+    pub fn contacts(&self) -> Result<Vec<String>> {
+        self.db().prepare("SELECT jid FROM names WHERE saved IS NOT NULL AND jid LIKE '%@s.whatsapp.net'")?.query_map([], |r| r.get(0))?.collect()
     }
 
     pub fn canonical(&self, jid: &str) -> Result<String> {
@@ -464,7 +529,7 @@ impl Store {
         let db = self.db();
         let mut msgs: Vec<Msg> = db
             .prepare(
-                "SELECT m.id, m.sender, coalesce(n.saved,n.push), m.from_me, m.ts, m.text, m.status, coalesce(l.pn,m.sender), m.media
+                "SELECT m.id, m.sender, coalesce(n.saved,n.push), m.from_me, m.ts, m.text, m.status, coalesce(l.pn,m.sender), m.media, m.edited>0
                  FROM messages m LEFT JOIN lids l ON l.lid=m.sender LEFT JOIN names n ON n.jid=coalesce(l.pn,m.sender)
                  WHERE m.chat=?1 AND m.status<>11 AND (?3='' OR instr(lower(m.text),lower(?3))>0) ORDER BY m.ts DESC, m.rowid DESC LIMIT ?2",
             )?
@@ -481,6 +546,7 @@ impl Store {
                     status: r.get(6)?,
                     media: r.get(8)?,
                     reactions: vec![],
+                    edited: r.get(9)?,
                 })
             })?
             .collect::<Result<_>>()?;
@@ -695,6 +761,51 @@ mod tests {
         assert_eq!((s.all_unread().unwrap(), s.unread(PN).unwrap(), s.unread("none").unwrap()), (7, 2, 0));
         s.mute("1@g.us", i64::MAX).unwrap();
         assert_eq!(s.all_unread().unwrap(), 2);
+    }
+
+    #[test]
+    fn only_the_author_edits_and_the_last_edit_stays() {
+        let s = store();
+        let (group, other) = ("1@g.us", "333@s.whatsapp.net");
+        s.write(|tx| {
+            tx.add_message(group, &msg("theirs", false, 1, "one"))?;
+            tx.add_message(group, &msg("mine", true, 2, "two"))
+        })
+        .unwrap();
+        let edit = |id: &str, by, at, text: &str| s.write(|tx| tx.edit(group, id, by, at, |_| Some((text.into(), None)))).unwrap();
+        let read = || s.messages(group, 9, "").unwrap().into_iter().map(|m| (m.text, m.edited)).collect::<Vec<_>>();
+        edit("theirs", Revoker::Person(other), 5, "forged");
+        edit("theirs", Revoker::Me, 5, "forged");
+        edit("mine", Revoker::Person(LID), 5, "forged");
+        assert_eq!(read(), [("one".into(), false), ("two".into(), false)]);
+        edit("theirs", Revoker::Person(LID), 7, "newer");
+        edit("theirs", Revoker::Person(LID), 6, "older, but late");
+        edit("mine", Revoker::Me, 5, "mine");
+        assert_eq!(read(), [("newer".into(), true), ("mine".into(), true)]);
+        s.write(|tx| tx.revoke(group, "mine", Revoker::Me)).unwrap();
+        edit("mine", Revoker::Me, 9, "back again");
+        assert_eq!(read()[1], ("You deleted this message".into(), false));
+    }
+
+    #[test]
+    fn statuses_last_a_day_and_only_their_author_takes_them_back() {
+        let s = store();
+        let (now, other) = (STATUS_LIFE + 100, "333@s.whatsapp.net");
+        s.write(|tx| {
+            for (id, ts) in [("old", 99), ("new", 101), ("gone", 102)] {
+                tx.add_message(STATUS, &Msg { status: SENT, ..msg(id, false, ts, id) })?;
+                tx.react(STATUS, id, "", "💚", 1)?;
+            }
+            tx.revoke(STATUS, "new", Revoker::Person(other))?;
+            tx.revoke(STATUS, "gone", Revoker::Person(LID))
+        })
+        .unwrap();
+        s.watched(&["new".into()]).unwrap();
+        let left = s.statuses(now).unwrap();
+        assert_eq!((left.len(), left[0].id.as_str(), left[0].status, left[0].reactions.len()), (1, "new", READ, 1));
+        assert!(s.chats("").unwrap().is_empty(), "statuses are no chat");
+        assert_eq!(s.end_statuses(now).unwrap().iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["old"]);
+        assert_eq!(s.messages(STATUS, 9, "").unwrap().len(), 2);
     }
 
     #[test]

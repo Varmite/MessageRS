@@ -7,10 +7,11 @@ MessageRS is unofficial and not affiliated with WhatsApp or Meta. WhatsApp may r
 ## Features
 
 - Link with a QR code, one-to-one and group chats
-- Replies, reactions, forwarding, deleting, typing indicators and every emoji
+- Replies, reactions, editing, forwarding, deleting, typing indicators and every emoji
 - Photos, videos and voice notes, with trimming and HD or SD sending
 - Voice and video calls, one-to-one and in groups
-- Profiles of people and groups
+- Statuses: watch, like, answer and post them
+- Profiles of people and groups, with editing
 - Windows notifications, with the app's own sounds, those of Windows or your own files
 - Dark and light mode, five colors and five sizes
 - Updates from inside the app

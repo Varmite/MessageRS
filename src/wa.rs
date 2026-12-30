@@ -3,7 +3,7 @@ use crate::call::Calls;
 use crate::media::{self, Format, Kind, Media};
 use crate::notify::{self, New, Viewing};
 use crate::profile::Profile;
-use crate::store::{self, Msg, READ, Revoker, Store, WAITING};
+use crate::store::{self, Msg, READ, Revoker, STATUS, Store, WAITING};
 use eframe::egui;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -24,7 +24,7 @@ use whatsapp_rust::wacore::proto_helpers::build_quote_context;
 use whatsapp_rust::waproto::codec;
 use whatsapp_rust::waproto::whatsapp::message::protocol_message;
 use whatsapp_rust::{InboundDurabilityHook, ProfilePictureRequest, ProfilePictureTarget, ProfilePictureType};
-use whatsapp_rust::{MessageRef, RevokeType};
+use whatsapp_rust::{MessageRef, RevokeType, StatusSendOptions};
 
 #[derive(Clone, PartialEq)]
 pub enum Status {
@@ -113,9 +113,9 @@ pub struct Wa {
     /// Chats whose photo was asked for since the app started.
     avatars: Mutex<HashSet<String>>,
     /// Photos that changed on disk and must be drawn anew.
-    new_avatars: Mutex<Vec<PathBuf>>,
+    pub(crate) new_avatars: Mutex<Vec<PathBuf>>,
     /// Whether a photo or video is on disk. Asking the disk for each on every frame is slow.
-    files: Mutex<HashMap<PathBuf, bool>>,
+    pub(crate) files: Mutex<HashMap<PathBuf, bool>>,
     /// Who is typing or recording, by chat and person.
     typing: Mutex<HashMap<(String, String), (ChatActivity, Instant)>>,
     /// Who is online, and otherwise when they were last, for those who share it.
@@ -189,7 +189,7 @@ fn keep_bytes(message: &wa::Message) -> Option<Vec<u8>> {
 }
 
 /// The whole message behind a stored one. `None` when only a description of it was kept.
-fn whole(m: &Msg) -> Option<wa::Message> {
+pub(crate) fn whole(m: &Msg) -> Option<wa::Message> {
     const KINDS: [&str; 9] = ["Photo", "Video", "Voice message", "Audio", "Document", "Sticker", "Location", "Contact", "Poll"];
     match &m.media {
         Some(bytes) => codec::message_decode(bytes).ok(),
@@ -199,20 +199,79 @@ fn whole(m: &Msg) -> Option<wa::Message> {
     }
 }
 
+/// The same message with other words, if it is text, or a photo or file with room for a caption.
+fn reword(message: &wa::Message, words: &str) -> Option<wa::Message> {
+    let mut m = message.clone().into_base_message();
+    // The secret belongs to the first version.
+    m.message_context_info = Default::default();
+    let caption = if m.text_content().is_some() {
+        let Some(old) = m.extended_text_message.as_option_mut() else { return Some(wa::Message::text(words)) };
+        // Without the preview of a link that may be gone.
+        let mut text = wa::message::ExtendedTextMessage::default();
+        text.context_info = std::mem::take(&mut old.context_info);
+        text.text = Some(words.to_owned());
+        *old = text;
+        return Some(m);
+    } else if let Some(image) = m.image_message.as_option_mut() {
+        &mut image.caption
+    } else if let Some(video) = m.video_message.as_option_mut() {
+        &mut video.caption
+    } else {
+        &mut m.document_message.as_option_mut()?.caption
+    };
+    *caption = Some(words.to_owned());
+    Some(m)
+}
+
+/// Whether WhatsApp lets this account edit the message, at the time `now`.
+pub fn editable(m: &Msg, now: i64) -> bool {
+    /// WhatsApp stops accepting edits after 15 minutes.
+    const EDIT_WINDOW: i64 = 15 * 60;
+    let sent = m.from_me && (store::SENT..=READ).contains(&m.status) && now - m.ts < EDIT_WINDOW;
+    sent && whole(m).is_some_and(|message| {
+        let words = message.text_content().or_else(|| message.get_caption().filter(|_| !message.get_base_message().document_message.is_set()));
+        words.is_some_and(|w| !w.is_empty()) && message.context_info().is_none_or(|c| c.is_forwarded != Some(true))
+    })
+}
+
+/// The id of the message that this one edits, its new version and the time in milliseconds.
+fn edit_of(message: &wa::Message) -> Option<(&str, &wa::Message, Option<i64>)> {
+    let edit = message.get_base_message().protocol_message.as_option().filter(|p| p.r#type == Some(protocol_message::Type::MESSAGE_EDIT))?;
+    Some((edit.key.as_option()?.id.as_deref()?, edit.edited_message.as_option()?, edit.timestamp_ms))
+}
+
+fn apply_edit(tx: &store::Tx, chat: &str, id: &str, by: Revoker, at: i64, edited: &wa::Message) -> rusqlite::Result<()> {
+    tx.edit(chat, id, by, at, |old| {
+        if store::VIEW_ONCE.contains(&old.text.as_str()) {
+            return None;
+        }
+        // Edits may leave out the file or the quote, so only the words are taken over.
+        let words = edited.text_content().or_else(|| edited.get_caption())?;
+        let new = whole(old).and_then(|m| reword(&m, words)).unwrap_or_else(|| edited.clone());
+        Some((describe(&new)?, keep_bytes(&new)))
+    })
+}
+
 /// Stores a message, or carries out what it does to an earlier one. Returns whether it is new.
 fn receive(tx: &store::Tx, info: &MessageInfo, message: &wa::Message) -> rusqlite::Result<bool> {
+    let status = info.source.chat.to_non_ad_string() == STATUS;
     if let Some(text) = describe(message) {
-        return incoming(tx, info, text, keep_bytes(message));
+        // A status in plain text has colors to keep.
+        return incoming(tx, info, text, if status { Some(codec::message_to_vec(message)) } else { keep_bytes(message) });
     }
     let (src, m) = (&info.source, message.get_base_message());
     let (chat, sender) = (src.chat.to_non_ad_string(), src.sender.to_non_ad_string());
-    if !store::is_chat(&chat) {
+    if !store::is_chat(&chat) && !status {
         return Ok(false);
     }
     if let Some(reaction) = m.reaction_message.as_option() {
         let id = reaction.key.as_option().and_then(|k| k.id.as_deref()).unwrap_or_default();
         let ts = reaction.sender_timestamp_ms.unwrap_or(info.timestamp.as_secs() * 1000);
         return tx.react(&chat, id, if src.is_from_me { "" } else { &sender }, reaction.text.as_deref().unwrap_or_default(), ts).map(|()| false);
+    }
+    if let Some((id, edited, at)) = edit_of(message) {
+        let by = if src.is_from_me { Revoker::Me } else { Revoker::Person(&sender) };
+        return apply_edit(tx, &chat, id, by, at.unwrap_or(info.timestamp.as_secs() * 1000), edited).map(|()| false);
     }
     if let Some(protocol) = m.protocol_message.as_option()
         && protocol.r#type == Some(protocol_message::Type::REVOKE)
@@ -230,7 +289,8 @@ fn receive(tx: &store::Tx, info: &MessageInfo, message: &wa::Message) -> rusqlit
 fn incoming(tx: &store::Tx, info: &MessageInfo, text: String, media: Option<Vec<u8>>) -> rusqlite::Result<bool> {
     let src = &info.source;
     let chat = src.chat.to_non_ad_string();
-    if !store::is_chat(&chat) {
+    let status = chat == STATUS;
+    if !store::is_chat(&chat) && !status {
         return Ok(false);
     }
     let sender = src.sender.to_non_ad_string();
@@ -247,6 +307,9 @@ fn incoming(tx: &store::Tx, info: &MessageInfo, text: String, media: Option<Vec<
     let ts = info.timestamp.as_secs();
     let new =
         tx.add_message(&chat, &Msg { id: info.id.to_string(), sender, from_me: src.is_from_me, ts, text, status: store::SENT, media, ..Default::default() })?;
+    if status {
+        return Ok(false); // no message to notify about
+    }
     if new {
         tx.touch_chat(&chat, None, ts, !src.is_from_me as i64)?;
         if src.is_from_me {
@@ -273,10 +336,12 @@ fn history(store: &Store, sync: &whatsapp_rust::types::events::LazyHistorySync) 
             let (mut last, mut added) = (0, 0);
             // The phone lists the newest message first.
             for info in conv.messages.iter().rev().filter_map(|m| m.message.as_option()) {
-                let (Some(key), Some(text)) = (info.key.as_option(), info.message.as_option().and_then(describe)) else {
-                    continue;
-                };
-                let Some(id) = key.id.clone() else { continue };
+                let (Some(key), Some(message)) = (info.key.as_option(), info.message.as_option()) else { continue };
+                // The phone hands over edited messages as their last edit.
+                let edit = edit_of(message);
+                let message = edit.map_or(message, |(_, new, _)| new);
+                let Some(text) = describe(message) else { continue };
+                let Some(id) = edit.map(|(id, ..)| id.to_owned()).or_else(|| key.id.clone()) else { continue };
                 let from_me = key.from_me == Some(true);
                 let sender = info.participant.as_ref().or(key.participant.as_ref()).unwrap_or(&conv.id);
                 if let (false, Some(name)) = (from_me, &info.push_name) {
@@ -292,10 +357,13 @@ fn history(store: &Store, sync: &whatsapp_rust::types::events::LazyHistorySync) 
                     text,
                     // The phone counts error=0, pending=1, server=2, delivered=3, read=4, played=5.
                     status: info.status.map_or(store::SENT, |s| (s as i64 - 1).clamp(store::SENT, READ)),
-                    media: info.message.as_option().and_then(keep_bytes),
+                    media: keep_bytes(message),
                     ..Default::default()
                 };
                 added += tx.add_message(&conv.id, &msg)? as i64;
+                if let Some((id, new, at)) = edit {
+                    apply_edit(tx, &conv.id, id, if from_me { Revoker::Me } else { Revoker::Person(sender) }, at.unwrap_or(ts * 1000), new)?;
+                }
                 for reaction in &info.reactions {
                     let Some(key) = reaction.key.as_option() else { continue };
                     let who = if key.from_me == Some(true) { "" } else { key.participant.as_ref().unwrap_or(&conv.id) };
@@ -311,6 +379,18 @@ fn history(store: &Store, sync: &whatsapp_rust::types::events::LazyHistorySync) 
     }
     let rest = stream.remainder()?;
     store.write(|tx| {
+        for info in &rest.status_v3_messages {
+            let (Some(key), Some(message)) = (info.key.as_option(), info.message.as_option()) else { continue };
+            let (Some(id), Some(text)) = (key.id.clone(), describe(message)) else { continue };
+            let from_me = key.from_me == Some(true);
+            let sender = info.participant.clone().or_else(|| key.participant.clone()).unwrap_or_default();
+            if sender.is_empty() && !from_me {
+                continue;
+            }
+            let status = info.status.map_or(store::SENT, |s| (s as i64 - 1).clamp(store::SENT, READ));
+            let ts = info.message_timestamp.unwrap_or(0) as i64;
+            tx.add_message(STATUS, &Msg { id, sender, from_me, ts, text, status, media: Some(codec::message_to_vec(message)), ..Default::default() })?;
+        }
         for m in &rest.phone_number_to_lid_mappings {
             if let (Some(pn), Some(lid)) = (&m.pn_jid, &m.lid_jid) {
                 tx.link(lid, pn)?;
@@ -327,7 +407,7 @@ fn history(store: &Store, sync: &whatsapp_rust::types::events::LazyHistorySync) 
 }
 
 /// Under its final name only once complete, so that a crash cannot leave half a file.
-fn save_whole(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn save_whole(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let partial = path.with_file_name(format!("partial-{name}"));
     std::fs::write(&partial, bytes)?;
@@ -408,6 +488,7 @@ impl Wa {
             avatar_slots: tokio::sync::Semaphore::new(2),
         });
         let (tx, rx) = mpsc::channel::<Arc<Event>>();
+        this.end_statuses();
         let worker = this.clone();
         std::thread::spawn(move || {
             for event in rx {
@@ -618,7 +699,9 @@ impl Wa {
             Event::Receipt(r) => {
                 let chat = r.source.chat.to_non_ad_string();
                 let ids: Vec<String> = r.message_ids.iter().map(|id| id.to_string()).collect();
+                let own = r.source.is_from_me || r.r#type == ReceiptType::ReadSelf;
                 match r.r#type {
+                    _ if chat == STATUS && own => self.store.watched(&ids)?,
                     ReceiptType::ReadSelf => self.seen_elsewhere(&chat, self.store.read_elsewhere(&chat, &ids, r.timestamp.as_secs())?)?,
                     ReceiptType::Read if r.source.is_from_me => self.seen_elsewhere(&chat, self.store.read_elsewhere(&chat, &ids, r.timestamp.as_secs())?)?,
                     _ if r.source.is_from_me => return Ok(()),
@@ -671,7 +754,7 @@ impl Wa {
     }
 
     /// Who wrote a message, in the kind of address its chat uses.
-    fn author(&self, client: &Client, chat: &str, m: &Msg) -> Result<Jid, Error> {
+    pub(crate) fn author(&self, client: &Client, chat: &str, m: &Msg) -> Result<Jid, Error> {
         if !m.from_me {
             return Ok(m.sender.parse()?);
         }
@@ -698,6 +781,30 @@ impl Wa {
                 this.changed();
                 this.tell(format!("The reaction was not sent: {e}"));
             }
+        });
+        Ok(())
+    }
+
+    /// Changes the words of a message for everyone, once the server has taken the request.
+    pub fn edit(self: &Arc<Self>, chat: &str, m: &Msg, words: &str) -> Result<(), Error> {
+        let client = self.client().filter(|_| self.status() == Status::Online).ok_or("Not connected yet")?;
+        if !editable(m, now().as_secs() as i64) {
+            return Err("WhatsApp only allows edits within 15 minutes of sending.".into());
+        }
+        let edited = whole(m).and_then(|message| reword(&message, words)).ok_or("This message cannot be edited.")?;
+        let (this, chat, m) = (self.clone(), chat.to_owned(), m.clone());
+        self.rt.spawn(async move {
+            let done = async {
+                let (jid, author): (Jid, Jid) = (chat.parse()?, this.author(&client, &chat, &m)?);
+                let target = MessageRef::new(&jid, m.id.parse()?, Some(&author), true)?;
+                client.edit_message(EditRequest::new(target, edited.clone())).await?;
+                this.store.write(|tx| apply_edit(tx, &chat, &m.id, Revoker::Me, now().as_millis() as i64, &edited))?;
+                Ok::<_, Error>(())
+            };
+            if let Err(e) = done.await {
+                this.tell(format!("Could not edit the message: {e}"));
+            }
+            this.changed();
         });
         Ok(())
     }
@@ -748,7 +855,7 @@ impl Wa {
     }
 
     /// Deletes the files of deleted messages, unless another message shows the same one.
-    fn remove_files(&self, msgs: &[Msg]) {
+    pub(crate) fn remove_files(&self, msgs: &[Msg]) {
         for m in msgs {
             let Some(message) = m.media.as_deref().and_then(|b| codec::message_decode(b).ok()) else { continue };
             let Some(media) = Media::of(&message) else { continue };
@@ -794,7 +901,8 @@ impl Wa {
     /// Tells the other side what this one is doing.
     pub fn show_activity(&self, chat: &str, activity: ChatActivity) {
         let (Some(client), Ok(jid)) = (self.client(), chat.parse::<Jid>()) else { return };
-        if self.status() == Status::Online {
+        // A status has nobody waiting for it.
+        if self.status() == Status::Online && chat != STATUS {
             self.rt.spawn(async move {
                 if let Err(e) = client.chatstate().send(&jid, activity).await {
                     eprintln!("could not send the typing state: {e}");
@@ -876,7 +984,12 @@ impl Wa {
             let (id, quoted) = (c.stanza_id.clone()?, c.quoted_message.as_option()?);
             let author = c.participant.as_deref().unwrap_or_default();
             let own = self.store.is_own(chat, &id).ok().flatten().unwrap_or(false);
-            let name = if own { "You".into() } else { self.store.name(author).unwrap_or_default() };
+            let status = c.remote_jid.as_deref() == Some(STATUS);
+            let own = own || self.client().is_some_and(|c| [c.pn(), c.lid()].into_iter().flatten().any(|jid| jid.to_non_ad_string() == author));
+            let mut name = if own { "You".into() } else { self.store.name(author).unwrap_or_default() };
+            if status {
+                name += " · Status";
+            }
             Some(Quote { id, name, text: describe(quoted).unwrap_or_else(|| "Message".into()) })
         });
         Row { media: message.as_ref().and_then(Media::of), forwarded: context.is_some_and(|c| c.is_forwarded == Some(true)), quote, msg }
@@ -946,21 +1059,21 @@ impl Wa {
     }
 
     /// Shows the message at once, then sends it.
-    fn queue(self: &Arc<Self>, client: &Arc<Client>, chat: &str, message: wa::Message) -> Result<(), Error> {
+    pub(crate) fn queue(self: &Arc<Self>, client: &Arc<Client>, chat: &str, message: wa::Message) -> Result<(), Error> {
         let id = client.generate_message_id();
         let mut msg = Msg {
             id: id.to_string(),
             from_me: true,
             text: describe(&message).unwrap_or_default(),
             status: store::PENDING,
-            media: keep_bytes(&message),
+            media: if chat == STATUS { Some(codec::message_to_vec(&message)) } else { keep_bytes(&message) },
             ..Default::default()
         };
         let wire = self.store.wire(chat)?;
         self.store.write(|tx| {
             msg.ts = tx.time_to_send(chat, now().as_secs() as i64)?;
             tx.add_message(chat, &msg)?;
-            tx.touch_chat(&wire, None, msg.ts, 0)
+            if chat == STATUS { Ok(()) } else { tx.touch_chat(&wire, None, msg.ts, 0) }
         })?;
         self.changed();
         self.rt.spawn(self.clone().deliver(client.clone(), chat.to_owned(), id, message));
@@ -1021,6 +1134,12 @@ impl Wa {
         }
         if message != before {
             self.store.set_media(chat, id.as_ref(), &codec::message_to_vec(&message))?;
+        }
+        if chat == STATUS {
+            let audience = self.audience()?;
+            let options = StatusSendOptions::default().with_message_id(id.clone()).with_privacy(audience.privacy);
+            client.status().send_raw(message, &audience.people, options).await?;
+            return Ok(());
         }
         let options = SendOptions::default().with_message_id(id.clone());
         client.send(SendRequest::new(&jid, message).with_options(options)).await?;
@@ -1160,7 +1279,7 @@ impl Wa {
         Ok(())
     }
 
-    fn avatar_path(&self, jid: &str) -> PathBuf {
+    pub(crate) fn avatar_path(&self, jid: &str) -> PathBuf {
         let safe = jid.replace(|c: char| !c.is_ascii_alphanumeric(), "_");
         self.dir.join("avatars").join(format!("{safe}.jpg"))
     }
@@ -1283,7 +1402,7 @@ impl Wa {
         self.revision.load(Ordering::SeqCst)
     }
 
-    fn changed(&self) {
+    pub(crate) fn changed(&self) {
         self.revision.fetch_add(1, Ordering::SeqCst);
         self.ctx.request_repaint();
     }
@@ -1304,6 +1423,46 @@ mod tests {
         let mut reaction = wa::Message::default();
         reaction.reaction_message = Some(wa::message::ReactionMessage::default()).into();
         assert_eq!(describe(&reaction), None);
+    }
+
+    #[test]
+    fn an_edit_changes_only_the_words() {
+        let stored = |message: &wa::Message| Msg {
+            from_me: true,
+            ts: 1000,
+            status: store::SENT,
+            text: describe(message).unwrap(),
+            media: keep_bytes(message),
+            ..Default::default()
+        };
+        let mut photo = wa::Message::default();
+        let mut image = wa::message::ImageMessage::default();
+        (image.caption, image.url) = (Some("beech".into()), Some("file".into()));
+        photo.image_message = Some(image).into();
+        let mut answer = wa::Message::default();
+        let mut long = wa::message::ExtendedTextMessage::default();
+        long.text = Some("yse".into());
+        answer.extended_text_message = Some(long).into();
+        answer.set_context_info(build_quote_context("ID", "1@s.whatsapp.net", &wa::Message::text("coming?")));
+        for message in [&photo, &answer, &wa::Message::text("hi")] {
+            assert!(editable(&stored(message), 1899) && !editable(&stored(message), 1900));
+        }
+        let new = reword(&photo, "beach").unwrap();
+        assert_eq!((describe(&new).as_deref(), new.image_message.as_option().unwrap().url.as_deref()), (Some("Photo: beach"), Some("file")));
+        let new = reword(&answer, "yes").unwrap();
+        assert_eq!((new.text_content(), new.context_info().unwrap().stanza_id.as_deref()), (Some("yes"), Some("ID")));
+        assert!(!editable(&stored(&answer.prepare_for_forward()), 1001), "forwarded messages stay as they are");
+        assert!(!editable(&Msg { from_me: false, ..stored(&photo) }, 1001));
+        photo.image_message.as_option_mut().unwrap().caption = None;
+        assert!(!editable(&stored(&photo), 1001), "nothing to edit");
+
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let chat = "1@s.whatsapp.net";
+        store.write(|tx| tx.add_message(chat, &Msg { id: "A".into(), ..stored(&answer) })).unwrap();
+        store.write(|tx| apply_edit(tx, chat, "A", Revoker::Me, 5, &wa::Message::text("yes"))).unwrap();
+        let after = store.messages(chat, 1, "").unwrap().remove(0);
+        assert_eq!((after.text.as_str(), after.edited), ("yes", true));
+        assert!(whole(&after).unwrap().context_info().is_some(), "the quote stays");
     }
 
     #[test]

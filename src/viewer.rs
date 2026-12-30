@@ -8,7 +8,7 @@ use std::borrow::Cow;
 use std::path::PathBuf;
 
 /// Around a picture in full, in both modes, so that its own colors stand out.
-const BACK: Color32 = Color32::from_rgb(14, 15, 15);
+pub const BACK: Color32 = Color32::from_rgb(14, 15, 15);
 /// A shorter video would be over before it is seen.
 const SHORTEST: f64 = 1.0;
 
@@ -16,7 +16,7 @@ const SHORTEST: f64 = 1.0;
 pub struct Attachment {
     pub path: PathBuf,
     /// Known for videos only, after a moment.
-    info: Option<Info>,
+    pub info: Option<Info>,
     /// The part of the video to send.
     pub trim: Option<[f64; 2]>,
 }
@@ -79,7 +79,7 @@ fn fit(size: Vec2, room: Rect) -> Rect {
     Rect::from_center_size(room.center(), size * scale)
 }
 
-fn show(ui: &egui::Ui, texture: &TextureHandle, room: Rect) {
+pub fn show(ui: &egui::Ui, texture: &TextureHandle, room: Rect) {
     let rect = fit(texture.resolution_vec2(), room);
     egui::Image::new((texture.id(), rect.size())).corner_radius(6).paint_at(ui, rect);
 }
@@ -412,7 +412,7 @@ impl App {
     /// Takes files dropped on the window. Shows where they will go while they hover over it.
     pub fn drop_files(&mut self, ui: &mut egui::Ui) {
         let (hovering, dropped) = ui.input(|i| (!i.raw.hovered_files.is_empty(), i.raw.dropped_files.iter().map(|f| f.path().to_owned()).collect::<Vec<_>>()));
-        let Some(open) = self.open.clone() else { return };
+        let Some(open) = self.target() else { return };
         if !dropped.is_empty() {
             self.close_viewer();
             self.attach(ui.ctx(), &open, dropped);
@@ -423,7 +423,12 @@ impl App {
             painter.rect_filled(ui.max_rect(), 0.0, c().bg.gamma_multiply(0.92));
             painter.rect_stroke(rect, 16.0, Stroke::new(2.0, c().accent), StrokeKind::Inside);
             let name = self.chats.iter().find(|chat| chat.jid == open).map_or("this chat", |chat| &chat.name);
-            painter.text(rect.center(), Align2::CENTER_CENTER, format!("Drop photos and videos to send them to {name}"), bold(18.0), c().text);
+            let text = if self.posting.is_some() {
+                "Drop photos and videos to share them as a status".into()
+            } else {
+                format!("Drop photos and videos to send them to {name}")
+            };
+            painter.text(rect.center(), Align2::CENTER_CENTER, text, bold(18.0), c().text);
         }
     }
 
@@ -434,7 +439,7 @@ impl App {
             let picture = |e: &egui::Event| if let egui::Event::PasteImage(picture) = e { Some(picture.clone()) } else { None };
             (i.events.iter().filter_map(picture).collect::<Vec<_>>(), keys.files_wanted(&i.events))
         });
-        let Some(open) = self.open.clone() else { return };
+        let Some(open) = self.target() else { return };
         let mut paths = vec![];
         for picture in pictures {
             match media::save_pasted(&picture, &self.wa.media_dir()) {

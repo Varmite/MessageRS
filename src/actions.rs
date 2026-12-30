@@ -1,10 +1,10 @@
-//! What can be done with messages: reacting, answering, forwarding, saving, selecting and deleting.
+//! What can be done with messages: reacting, answering, editing, forwarding, saving, selecting and deleting.
 use crate::ffmpeg;
 use crate::profile::Act;
 use crate::settings::Page;
 use crate::store::{self, Chat, Msg};
 use crate::theme::c;
-use crate::wa::Row;
+use crate::wa::{Row, editable};
 use crate::{App, bold, card, chat_row, emoji_picker, icon_button, icons};
 use eframe::egui::{self, Align, Color32, Layout, Margin, Pos2, RichText, Stroke, Vec2, vec2};
 
@@ -30,6 +30,7 @@ pub enum Dialog {
     /// About this person or group.
     Profile(String),
     Delete(Vec<String>),
+    DeleteStatus(String),
     Forward {
         ids: Vec<String>,
         search: String,
@@ -76,7 +77,7 @@ impl App {
         let (id, m) = (menu.id.clone(), &row.msg);
         let (mut open, mut done, mut more) = (true, false, menu.emoji);
         let mut emoji = None;
-        let (mut answer, mut dialog, mut save, mut select) = (false, None, false, false);
+        let (mut answer, mut edit, mut dialog, mut save, mut select) = (false, false, None, false, false);
         egui::Popup::new(egui::Id::unique("message menu"), ui.ctx().clone(), menu.at, ui.layer_id())
             .kind(egui::PopupKind::Menu)
             .open_bool(&mut open)
@@ -107,6 +108,7 @@ impl App {
                     ui.add_space(4.0);
                     ui.separator();
                     answer = item(ui, icons::ARROW_BEND_UP_LEFT, "Reply");
+                    edit = editable(m, jiff::Timestamp::now().as_second()) && item(ui, icons::PENCIL_SIMPLE, "Edit");
                     if item(ui, icons::ARROW_BEND_UP_RIGHT, "Forward") {
                         dialog = Some(false);
                     }
@@ -122,9 +124,15 @@ impl App {
                     dialog = Some(true);
                 }
             });
-        if answer {
-            self.answering = Some(m.clone());
+        let (m, words) = (m.clone(), row.media.as_ref().map_or(&m.text, |media| &media.caption).clone());
+        if answer || edit {
+            self.stop_editing();
+            self.answering = answer.then(|| m.clone());
             self.focus_composer = true;
+        }
+        if edit {
+            let draft = self.drafts.insert(jid.to_owned(), words).unwrap_or_default();
+            self.editing = Some((m, draft));
         }
         if save {
             self.save(vec![id.clone()]);
@@ -140,7 +148,7 @@ impl App {
             Some(false) => self.start_forward(vec![id]),
             None => {}
         }
-        if !open || done || answer || save || select || emoji.is_some() || dialog.is_some() {
+        if !open || done || answer || edit || save || select || emoji.is_some() || dialog.is_some() {
             self.menu = None;
         } else if let Some(menu) = &mut self.menu {
             menu.emoji = more;
@@ -221,6 +229,7 @@ impl App {
             }
             Dialog::Settings(page) => close = self.settings_page(ui, page, &mut next),
             Dialog::Profile(jid) => (close, act) = self.profile_page(ui, jid),
+            Dialog::DeleteStatus(id) => close = self.delete_status_dialog(ui, id),
             Dialog::Delete(ids) => {
                 let msgs = self.msgs(ids);
                 let now = jiff::Timestamp::now().as_second();
@@ -293,6 +302,7 @@ impl App {
         match act {
             Some(Act::Chat(jid)) => return self.select(jid),
             Some(Act::Person(jid)) => return self.view_profile(&jid),
+            Some(Act::Photo(jid)) => return self.photo_page = Some(jid),
             Some(Act::Call(jid, video)) => {
                 self.error = self.wa.start_call(&jid, video).err().map(|e| e.to_string());
                 return;

@@ -13,6 +13,7 @@ mod profile;
 mod settings;
 mod sound;
 mod squircle;
+mod status;
 mod store;
 mod theme;
 mod tray;
@@ -72,14 +73,26 @@ struct App {
     go_to: Option<String>,
     /// The message the next one will answer.
     answering: Option<Msg>,
+    /// The message being edited, and the draft that waits meanwhile.
+    editing: Option<(Msg, String)>,
     /// While not empty, a click selects a message.
     selected: Vec<String>,
+    /// Everyone with a status, whether their list shows in place of the chats, and the one on screen.
+    people: Vec<status::Person>,
+    statuses: bool,
+    story: Option<status::Show>,
+    /// While a new status is being written, the number of its background.
+    posting: Option<usize>,
     menu: Option<actions::Menu>,
     dialog: Option<actions::Dialog>,
     /// The size of the window to open with next time, and whether it is maximized.
     window: ([f32; 2], bool),
     /// Whether the chat of the open profile is muted.
     muted: bool,
+    /// What is being changed about the open profile.
+    profile_edit: Option<profile::Edit>,
+    /// Whose profile photo fills the window.
+    photo_page: Option<String>,
     /// The photo or video shown in full.
     viewer: Option<String>,
     /// What plays right now, by message or file.
@@ -172,10 +185,17 @@ impl App {
             heights: Default::default(),
             go_to: None,
             answering: None,
+            editing: None,
             selected: vec![],
+            people: vec![],
+            statuses: false,
+            story: None,
+            posting: None,
             menu: None,
             dialog: offer.then_some(actions::Dialog::Ffmpeg),
             muted: false,
+            profile_edit: None,
+            photo_page: None,
             window: (settings::get().window, settings::get().maximized),
             viewer: None,
             player: None,
@@ -225,6 +245,7 @@ impl App {
             Filter::Groups => store::is_group(&c.jid),
         });
         self.reload_messages()?;
+        self.reload_statuses()?;
         self.textures.tidy();
         self.reloaded = Instant::now();
         Ok(())
@@ -252,7 +273,9 @@ impl App {
             return;
         }
         self.stop_typing();
+        self.stop_posting();
         self.wa.watch_person(&jid);
+        self.stop_editing();
         self.open = Some(jid);
         self.limit = PAGE;
         self.focus_composer = true;
@@ -367,7 +390,7 @@ impl App {
     fn sidebar(&mut self, ui: &mut egui::Ui, status: &Status) {
         let search_id = egui::Id::unique("search");
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Chats").font(bold(22.0)));
+            ui.label(RichText::new(if self.statuses { "Status" } else { "Chats" }).font(bold(22.0)));
             let note = match status {
                 Status::Online => "",
                 Status::Syncing => "Syncing…",
@@ -376,10 +399,24 @@ impl App {
             };
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if icon_button(ui, icons::NOTE_PENCIL, "New chat", true).clicked() {
+                    self.statuses = false;
                     ui.memory_mut(|m| m.request_focus(search_id));
                 }
                 if icon_button(ui, icons::GEAR, "Settings", true).clicked() {
                     self.dialog = Some(actions::Dialog::Settings(settings::Page::Look));
+                }
+                let (icon, label) = if self.statuses { (icons::CHATS, "Chats") } else { (icons::CIRCLE_DASHED, "Status") };
+                let button = icon_button(ui, icon, label, true);
+                if !self.statuses && self.people.iter().any(status::Person::fresh) {
+                    ui.painter().circle(button.rect.right_top() + vec2(-5.0, 5.0), 5.0, c().fill, egui::Stroke::new(2.0, c().panel));
+                }
+                if button.clicked() {
+                    self.statuses = !self.statuses;
+                    self.stop_posting();
+                    self.wa.end_statuses();
+                    if let Err(e) = self.reload_statuses() {
+                        self.wa.say(format!("Could not read statuses: {e}"));
+                    }
                 }
                 ui.add(egui::Label::new(RichText::new(note).small().color(c().muted)).truncate());
             });
@@ -403,6 +440,9 @@ impl App {
                 }
             }
             ui.add_space(12.0);
+        }
+        if self.statuses {
+            return self.status_list(ui);
         }
         let search = egui::TextEdit::singleline(&mut self.search)
             .id(search_id)
@@ -532,16 +572,31 @@ impl App {
                     return self.recording(ui, jid);
                 }
                 if let Some(m) = &self.answering
-                    && answer_strip(ui, m)
+                    && answer_strip(ui, m, if m.from_me { "You" } else { &m.sender_name }, "Do not reply")
                 {
                     self.answering = None;
+                }
+                if let Some((m, _)) = &self.editing
+                    && answer_strip(ui, m, "Edit message", "Stop editing")
+                {
+                    self.stop_editing();
+                    self.focus_composer = true;
                 }
                 let files = self.attached.entry(jid.to_owned()).or_default();
                 let draft = self.drafts.entry(jid.to_owned()).or_default();
                 let before = draft.clone();
-                let action = composer(ui, draft, std::mem::take(&mut self.focus_composer), !files.is_empty());
+                let action = composer(ui, draft, std::mem::take(&mut self.focus_composer), !files.is_empty() && self.editing.is_none());
                 let typed = *draft != before;
-                if action == Some(Compose::Send) {
+                if let (Some(Compose::Send), Some((m, _))) = (&action, &self.editing) {
+                    match self.wa.edit(jid, m, draft.trim()) {
+                        Ok(()) => {
+                            self.stop_editing();
+                            self.error = None;
+                        }
+                        Err(e) => self.error = Some(e.to_string()),
+                    }
+                    self.focus_composer = true;
+                } else if action == Some(Compose::Send) {
                     let format = |file: &viewer::Attachment| Format { hd: self.hd, trim: file.trim };
                     let sent = if files.is_empty() {
                         self.wa.send_text(jid, draft.trim(), self.answering.as_ref())
@@ -560,6 +615,9 @@ impl App {
                         Err(e) => self.error = Some(e.to_string()),
                     }
                     self.focus_composer = true;
+                }
+                if matches!(action, Some(Compose::Attach | Compose::Record)) {
+                    self.stop_editing();
                 }
                 match action {
                     Some(Compose::Attach) => self.pick_files(ui.ctx(), jid),
@@ -582,6 +640,13 @@ impl App {
             self.messages(ui, jid);
         });
         self.message_menu(ui, jid);
+    }
+
+    /// Puts back the draft that an edit took the place of.
+    fn stop_editing(&mut self) {
+        if let (Some((_, draft)), Some(chat)) = (self.editing.take(), &self.open) {
+            self.drafts.insert(chat.clone(), draft);
+        }
     }
 
     fn messages(&mut self, ui: &mut egui::Ui, jid: &str) {
@@ -815,7 +880,7 @@ impl eframe::App for App {
             ui.ctx().request_repaint();
         }
         for path in self.wa.take_new_avatars() {
-            self.textures.forget(|key| *key == *path.to_string_lossy());
+            self.textures.forget(|key| *key.strip_prefix("large ").unwrap_or(key) == *path.to_string_lossy());
         }
         let linking = matches!(status, Status::Qr(_) | Status::QrExpired);
         if linking
@@ -831,6 +896,10 @@ impl eframe::App for App {
             return;
         }
         let wanted = self.wa.wanted.lock().unwrap().take();
+        if wanted.is_some() {
+            (self.story, self.photo_page, self.statuses) = (None, None, false);
+            self.stop_posting();
+        }
         if let Some(jid) = wanted.filter(|jid| self.open.as_ref() != Some(jid)) {
             self.close_viewer();
             self.select(jid);
@@ -844,7 +913,14 @@ impl eframe::App for App {
             if self.viewer.is_some() {
                 self.close_viewer();
             }
+            (self.story, self.photo_page) = (None, None);
             self.player = None;
+        }
+        if let Some(jid) = self.photo_page.clone() {
+            return self.profile_photo_page(ui, &jid);
+        }
+        if self.story.is_some() {
+            return self.status_page(ui);
         }
         if let Some(id) = self.viewer.clone() {
             return self.viewer_page(ui, &id);
@@ -852,6 +928,7 @@ impl eframe::App for App {
         if self.dialog.is_none() && self.menu.is_none() && ui.input(|i| i.key_pressed(Key::Escape)) {
             self.selected.clear();
             self.answering = None;
+            self.stop_editing();
         }
         ui.painter().rect_filled(ui.max_rect(), 0.0, c().bg);
         egui::Panel::left("chats")
@@ -867,6 +944,7 @@ impl eframe::App for App {
                 self.call_card(ui, &call);
             }
             match self.open.clone() {
+                _ if self.posting.is_some() => self.status_composer(ui),
                 Some(jid) => self.conversation(ui, &jid),
                 None => {
                     ui.centered_and_justified(|ui| ui.label(RichText::new("Pick a chat to start").size(17.0).color(c().muted)));
@@ -875,6 +953,7 @@ impl eframe::App for App {
         });
         if let Some(open) = &self.open
             && status == Status::Online
+            && self.posting.is_none()
             && ui.input(|i| i.focused)
             && self.chats.iter().any(|c| c.jid == *open && c.unread > 0)
             && let Err(e) = self.wa.mark_read(open)
@@ -886,7 +965,10 @@ impl eframe::App for App {
     /// Runs before every frame, and also while the window is hidden.
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         // `i.focused` is from the last drawn frame, and nothing is drawn while minimized.
-        let viewing = notify::Viewing { focused: ctx.input(|i| i.raw.focused) && !tray::hidden(), chat: self.open.clone() };
+        let viewing = notify::Viewing {
+            focused: ctx.input(|i| i.raw.focused) && !tray::hidden(),
+            chat: self.open.clone().filter(|_| self.story.is_none() && self.posting.is_none()),
+        };
         self.wa.announce_presence(viewing.focused);
         *self.wa.viewing.lock().unwrap() = viewing;
         if tray::quit_chosen() {
@@ -912,6 +994,8 @@ impl eframe::App for App {
             self.wa.hang_up();
             self.recorder = None;
             self.close_viewer();
+            self.story = None;
+            self.stop_posting();
             self.stop_typing();
             // Windows may shut down before the app is ever quit.
             settings::save(|s| (s.window, s.maximized) = self.window);
@@ -1153,16 +1237,15 @@ fn cover(ui: &egui::Ui, texture: &egui::TextureHandle, rect: egui::Rect, corner:
 }
 
 /// The message being answered, above the text box. Returns whether to answer nothing after all.
-fn answer_strip(ui: &mut egui::Ui, m: &Msg) -> bool {
+fn answer_strip(ui: &mut egui::Ui, m: &Msg, title: &str, cancel: &str) -> bool {
     let mut stop = false;
     egui::Frame::new().fill(c().raised).corner_radius(10).inner_margin(Margin { left: 14, right: 8, top: 7, bottom: 7 }).show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                stop = icon_button(ui, icons::X, "Do not reply", true).clicked();
+                stop = icon_button(ui, icons::X, cancel, true).clicked();
                 ui.with_layout(Layout::top_down(Align::Min), |ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
-                    let name = if m.from_me { "You" } else { &m.sender_name };
-                    ui.label(RichText::new(name).font(bold(12.5)).color(c().accent));
+                    ui.label(RichText::new(title).font(bold(12.5)).color(c().accent));
                     ui.add(egui::Label::new(RichText::new(m.text.replace('\n', " ")).size(13.0).color(c().muted)).truncate());
                 });
             });
@@ -1246,6 +1329,7 @@ fn composer(ui: &mut egui::Ui, draft: &mut String, focus: bool, has_files: bool)
         let field = egui::Frame::new().fill(c().field).stroke(edge).corner_radius(12).inner_margin(Margin::symmetric(14, 1));
         field.show(ui, |ui| {
             egui::ScrollArea::vertical().max_height(140.0).min_scrolled_height(one_line).max_width(width).show(ui, |ui| {
+                let end = egui::text::CCursor::new(draft.chars().count());
                 let edit = egui::TextEdit::multiline(draft)
                     .id(id)
                     .hint_text(if has_files { "Add a caption" } else { "Write a message" })
@@ -1253,6 +1337,12 @@ fn composer(ui: &mut egui::Ui, draft: &mut String, focus: bool, has_files: bool)
                     .frame(egui::Frame::NONE.inner_margin(Margin::symmetric(0, 9)))
                     .return_key(egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, Key::Enter))
                     .desired_width(width);
+                if focus {
+                    // A text that was just put here is continued at its end.
+                    let mut state = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
+                    state.cursor.set_char_range(Some(egui::text::CCursorRange::one(end)));
+                    egui::TextEdit::store_state(ui.ctx(), id, state);
+                }
                 let edit = ui.add(edit);
                 if focus {
                     edit.request_focus();
@@ -1549,7 +1639,8 @@ fn bubble(ui: &mut egui::Ui, row: &Row, time: &str, show_sender: bool, view: &Vi
         } else {
             ui.painter().layout(words.clone(), FontId::proportional(15.0), c().text, max)
         };
-        let mut footer = egui::text::LayoutJob::simple_singleline(time.to_owned(), FontId::proportional(11.0), faint);
+        let time = &if m.edited { format!("Edited  {time}") } else { time.to_owned() };
+        let mut footer = egui::text::LayoutJob::simple_singleline(time.clone(), FontId::proportional(11.0), faint);
         let (icon, color, meaning) = if m.from_me && m.status < store::CALL { tick(m.status, faint) } else { ("", faint, "") };
         footer.append(icon, 3.0, egui::TextFormat::simple(FontId::proportional(13.0), color));
         let footer = ui.painter().layout_job(footer);
@@ -1820,6 +1911,18 @@ mod tests {
         assert_eq!(frame(vec![enter(shift)], shift), (false, "hey\n".into()));
         assert_eq!(frame(vec![egui::Event::Text("you".into())], none), (false, "hey\nyou".into()));
         assert_eq!(frame(vec![enter(none)], none), (true, "hey\nyou".into()));
+    }
+
+    #[test]
+    fn typing_continues_after_a_text_to_edit() {
+        let ctx = egui::Context::default();
+        style(&ctx);
+        let mut draft = "teh".to_owned();
+        for (focus, events) in [(true, vec![]), (false, vec![egui::Event::Text("!".into())])] {
+            let input = egui::RawInput { focused: true, events, ..Default::default() };
+            ctx.run_ui(input, |ui| _ = composer(ui, &mut draft, focus, false)).textures_delta.clear();
+        }
+        assert_eq!(draft, "teh!");
     }
 
     #[test]

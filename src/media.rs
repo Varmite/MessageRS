@@ -294,6 +294,19 @@ fn jpeg(image: &DynamicImage, side: u32, quality: u8) -> Result<(Vec<u8>, [u32; 
     Ok((out, [rgb.width(), rgb.height()]))
 }
 
+/// The middle of a picture, as a square of the size WhatsApp uses for profiles.
+pub fn profile_photo(path: &Path) -> Result<Vec<u8>, Error> {
+    let image = still(path)?;
+    let side = image.width().min(image.height());
+    let square = image.crop_imm((image.width() - side) / 2, (image.height() - side) / 2, side, side);
+    Ok(jpeg(&square, 640, 90)?.0)
+}
+
+/// These bytes if they are a JPEG already, else the picture as one.
+pub fn as_jpeg(bytes: Vec<u8>) -> Result<Vec<u8>, Error> {
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) { Ok(bytes) } else { Ok(jpeg(&decode(&bytes)?, u32::MAX, 95)?.0) }
+}
+
 /// Saves the poster of a video that is already in the media folder.
 pub fn make_poster(video: &Path, seconds: f64) -> Result<DynamicImage, Error> {
     // The sound can outlast the picture, which leaves no frame at that time.
@@ -515,6 +528,21 @@ fn oldest_kept(mut pictures: Vec<(u64, usize)>, most: usize) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profile_photos_are_square_jpegs() {
+        let path = std::env::temp_dir().join(format!("messagers-profile-{}.png", std::process::id()));
+        // Red on both sides of a blue middle.
+        let picture = image::RgbImage::from_fn(900, 300, |x, _| if (300..600).contains(&x) { image::Rgb([0, 0, 255]) } else { image::Rgb([255, 0, 0]) });
+        picture.save(&path).unwrap();
+        let photo = profile_photo(&path).unwrap();
+        let jpeg = as_jpeg(std::fs::read(&path).unwrap()).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let square = decode(&photo).unwrap().to_rgb8();
+        assert_eq!(square.dimensions(), (300, 300));
+        assert!(square.pixels().all(|p| p[2] > 200 && p[0] < 60), "only the middle is left");
+        assert!(jpeg.starts_with(&[0xFF, 0xD8, 0xFF]) && as_jpeg(jpeg.clone()).unwrap() == jpeg);
+    }
 
     const SD: Format = Format { hd: false, trim: None };
     const HD: Format = Format { hd: true, trim: None };

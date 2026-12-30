@@ -92,7 +92,7 @@ const FRESH_MEDIA: i64 = 14 * 24 * 3600;
 
 /// More than any photo or video WhatsApp lets people send as such.
 const DOWNLOAD_LIMIT: u64 = 256 << 20;
-/// Messages older than this many seconds came while the app was closed, and the phone has told of them already.
+/// Messages older than this many seconds were missed at first, and the phone may have told of them already.
 const NEWS: i64 = 120;
 
 pub struct Wa {
@@ -120,6 +120,8 @@ pub struct Wa {
     typing: Mutex<HashMap<(String, String), (ChatActivity, Instant)>>,
     /// Who is online, and otherwise when they were last, for those who share it.
     presence: Mutex<HashMap<String, Presence>>,
+    /// Messages to notify about once it is clear that they are still unread, by chat.
+    pub(crate) late: Mutex<HashMap<String, New>>,
     /// Whether others were told that this account is online, and when. `None` after connecting.
     announced: Mutex<Option<(bool, Instant)>>,
     /// Something to tell the user that no message on screen can show.
@@ -397,6 +399,7 @@ impl Wa {
             files: Mutex::default(),
             typing: Mutex::default(),
             presence: Mutex::default(),
+            late: Mutex::default(),
             announced: Mutex::default(),
             notice: Mutex::default(),
             viewing: Mutex::default(),
@@ -462,17 +465,17 @@ impl Wa {
     }
 
     fn save(self: &Arc<Self>, batch: &[InboundMessage]) -> rusqlite::Result<()> {
-        let mut news = vec![];
+        let (mut news, mut late) = (vec![], vec![]);
         let recent = now().as_secs() as i64 - NEWS;
         self.store.write(|tx| {
             for m in batch {
                 let src = &m.info.source;
                 if receive(tx, &m.info, &m.message)?
                     && !src.is_from_me
-                    && m.info.timestamp.as_secs() > recent
                     && let Some(text) = describe(&m.message)
                 {
-                    news.push(New { chat: src.chat.to_non_ad_string(), sender: src.sender.to_non_ad_string(), text });
+                    let list = if m.info.timestamp.as_secs() > recent { &mut news } else { &mut late };
+                    list.push(New { chat: src.chat.to_non_ad_string(), sender: src.sender.to_non_ad_string(), text });
                 }
             }
             Ok(())
@@ -483,15 +486,8 @@ impl Wa {
             self.typing.lock().unwrap().remove(&(chat, m.info.source.sender.to_non_ad_string()));
         }
         self.changed();
-        if !news.is_empty() {
-            // Windows can be slow to answer, and the server is waiting for this message to be saved.
-            let this = self.clone();
-            std::thread::spawn(move || {
-                if let Err(e) = this.announce(news) {
-                    eprintln!("could not notify about a message: {e}");
-                }
-            });
-        }
+        late.into_iter().for_each(|new| self.tell_late(new));
+        self.tell_now(news);
         Ok(())
     }
 
@@ -543,7 +539,16 @@ impl Wa {
                 } else {
                     WAITING.into()
                 };
-                self.store.write(|tx| incoming(tx, &m.info, text, None))?;
+                let src = &m.info.source;
+                let new = New { chat: src.chat.to_non_ad_string(), sender: src.sender.to_non_ad_string(), text: text.clone() };
+                if self.store.write(|tx| incoming(tx, &m.info, text, None))? && !src.is_from_me {
+                    if new.text == WAITING {
+                        // The message itself often follows within a second.
+                        self.tell_late(New { text: "New message".into(), ..new });
+                    } else {
+                        self.tell_now(vec![new]);
+                    }
+                }
             }
             Event::HistorySync(sync) => history(&self.store, sync)?,
             Event::ContactUpdate(c) => {

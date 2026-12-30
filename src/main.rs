@@ -2,6 +2,7 @@
 
 mod actions;
 mod av;
+mod badge;
 mod call;
 mod call_view;
 mod ffmpeg;
@@ -112,6 +113,8 @@ struct App {
     error: Option<String>,
     /// The setting this follows, and the icon while there is one.
     tray: (bool, Option<tray::Tray>),
+    /// The change up to which unread messages were counted, and the number on the icons.
+    badge: (u64, Option<i64>),
     /// Held for the life of the process: two copies would corrupt the encryption session.
     _lock: std::fs::File,
 }
@@ -195,6 +198,7 @@ impl App {
             find: None,
             error: None,
             tray: (false, None),
+            badge: (0, None),
             _lock: lock,
         })
     }
@@ -880,8 +884,9 @@ impl eframe::App for App {
     }
 
     /// Runs before every frame, and also while the window is hidden.
-    fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
-        let viewing = notify::Viewing { focused: ctx.input(|i| i.focused) && !tray::hidden(), chat: self.open.clone() };
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        // `i.focused` is from the last drawn frame, and nothing is drawn while minimized.
+        let viewing = notify::Viewing { focused: ctx.input(|i| i.raw.focused) && !tray::hidden(), chat: self.open.clone() };
         self.wa.announce_presence(viewing.focused);
         *self.wa.viewing.lock().unwrap() = viewing;
         if tray::quit_chosen() {
@@ -891,6 +896,16 @@ impl eframe::App for App {
         let settings = settings::get();
         if settings.tray != self.tray.0 {
             self.tray = (settings.tray, if settings.tray { tray::icon(ctx) } else { None });
+            self.badge = (0, None);
+        }
+        let revision = self.wa.revision();
+        if self.badge.0 != revision {
+            self.badge.0 = revision;
+            if let Ok(unread) = self.store.all_unread()
+                && self.badge.1.replace(unread) != Some(unread)
+            {
+                tray::badge(frame, self.tray.1.as_ref(), unread);
+            }
         }
         if ctx.input(|i| i.viewport().close_requested()) && self.tray.1.is_some() && !tray::quitting() {
             // Nothing may keep listening or playing once the window is gone.
@@ -1718,7 +1733,9 @@ fn graphics(drawing: Drawing) -> eframe::WgpuConfiguration {
 }
 
 fn run(drawing: Drawing) -> eframe::Result {
-    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).expect("the bundled icon is valid");
+    // On Windows, `tray::badge` gives the window its icons, and eframe would put its own over them.
+    let png = include_bytes!("../assets/icon.png");
+    let icon = if cfg!(windows) { Default::default() } else { eframe::icon_data::from_png_bytes(png).expect("the bundled icon is valid") };
     let settings = settings::get();
     let viewport = egui::ViewportBuilder::default().with_inner_size(settings.window).with_maximized(settings.maximized);
     let options = eframe::NativeOptions {

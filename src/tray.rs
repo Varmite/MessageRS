@@ -43,16 +43,49 @@ pub fn quit(ctx: &Context) {
 #[cfg(windows)]
 mod system {
     use super::{quit, show};
+    use crate::badge;
     use eframe::egui::Context;
     use std::path::Path;
     use tray_icon::menu::{Menu, MenuEvent, MenuItem};
     use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, WPARAM};
     use windows::Win32::System::Threading::{CreateEventW, INFINITE, SetEvent, WaitForSingleObject};
-    use windows::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow};
+    use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        ASFW_ANY, AllowSetForegroundWindow, CreateIconFromResourceEx, DestroyIcon, HICON, ICON_BIG, ICON_SMALL, LR_DEFAULTCOLOR, SM_CXICON, SM_CXSMICON,
+        SendMessageW, WM_SETICON,
+    };
     use windows::core::HSTRING;
 
     pub type Tray = tray_icon::TrayIcon;
+
+    /// Shows the number of unread messages on the icons in the taskbar and the tray.
+    pub fn badge(window: HWND, tray: Option<&Tray>, unread: i64) -> Result<(), crate::Error> {
+        // SAFETY: plain calls.
+        let [big, small] = unsafe {
+            let dpi = GetDpiForWindow(window).max(96);
+            // The taskbar shows icons a little larger than it asks for.
+            [GetSystemMetricsForDpi(SM_CXICON, dpi) * 3 / 2, GetSystemMetricsForDpi(SM_CXSMICON, dpi)]
+        };
+        for (kind, size) in [(ICON_BIG, big), (ICON_SMALL, small)] {
+            let mut png = std::io::Cursor::new(vec![]);
+            badge::icon(size as u32, unread).write_to(&mut png, image::ImageFormat::Png)?;
+            // SAFETY: the picture outlives the call. The icon the window had is no longer used by anyone, as only this function gives it icons.
+            unsafe {
+                let icon = CreateIconFromResourceEx(png.get_ref(), true, 0x0003_0000, size, size, LR_DEFAULTCOLOR)?;
+                let old = SendMessageW(window, WM_SETICON, Some(WPARAM(kind as usize)), Some(LPARAM(icon.0 as isize)));
+                if old.0 != 0 {
+                    let _ = DestroyIcon(HICON(old.0 as *mut _));
+                }
+            }
+        }
+        if let Some(tray) = tray {
+            let picture = badge::icon(small as u32, unread);
+            tray.set_icon(Some(Icon::from_rgba(picture.into_raw(), small as u32, small as u32)?))?;
+            tray.set_tooltip(Some(if unread > 0 { format!("MessageRS, {unread} unread") } else { "MessageRS".into() }))?;
+        }
+        Ok(())
+    }
 
     pub fn icon(ctx: &Context) -> Option<Tray> {
         let add = || -> Result<Tray, crate::Error> {
@@ -116,3 +149,16 @@ mod system {
 }
 
 pub use system::{Tray, icon, listen, show_running};
+
+/// Shows the number of unread messages on every icon of the app.
+#[cfg_attr(not(windows), expect(unused_variables))]
+pub fn badge(frame: &eframe::Frame, tray: Option<&Tray>, unread: i64) {
+    #[cfg(windows)]
+    {
+        use eframe::egui_wgpu::wgpu::rwh::{HasWindowHandle, RawWindowHandle};
+        let Ok(RawWindowHandle::Win32(window)) = frame.window_handle().map(|h| h.as_raw()) else { return };
+        if let Err(e) = system::badge(windows::Win32::Foundation::HWND(window.hwnd.get() as *mut _), tray, unread) {
+            eprintln!("could not show the number of unread messages: {e}");
+        }
+    }
+}

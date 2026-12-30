@@ -25,22 +25,66 @@ pub struct Viewing {
 }
 
 impl Wa {
-    pub(crate) fn announce(self: &Arc<Self>, news: Vec<New>) -> Result<(), Error> {
+    /// Notifies about messages. Windows can be slow to answer, and the server waits until messages are saved, so this does not wait.
+    pub(crate) fn tell_now(self: &Arc<Self>, news: Vec<New>) {
+        if news.is_empty() {
+            return;
+        }
+        {
+            let mut late = self.late.lock().unwrap();
+            for new in &news {
+                late.remove(&new.chat);
+            }
+        }
+        let this = self.clone();
+        std::thread::spawn(move || this.announce(news).unwrap_or_else(|e| eprintln!("could not notify about a message: {e}")));
+    }
+
+    /// Notifies about a message from a while ago, such as after the PC slept, unless word comes that the phone showed it already.
+    pub(crate) fn tell_late(self: &Arc<Self>, new: New) {
+        /// The server sends everything that was missed within moments.
+        const SETTLE: Duration = Duration::from_secs(3);
+        let mut late = self.late.lock().unwrap();
+        let waiting = !late.is_empty();
+        late.insert(new.chat.clone(), new);
+        if waiting {
+            return;
+        }
+        let this = self.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(SETTLE);
+            let mut news: Vec<New> = std::mem::take(&mut *this.late.lock().unwrap()).into_values().collect();
+            news.retain(|new| this.store.unread(&new.chat).unwrap_or(1) > 0);
+            this.announce(news).unwrap_or_else(|e| eprintln!("could not notify about a message: {e}"));
+        });
+    }
+
+    fn announce(self: &Arc<Self>, mut news: Vec<New>) -> Result<(), Error> {
+        /// More chats than this share one notification.
+        const MANY: usize = 4;
         let settings = settings::get();
         if !settings.notify {
             return Ok(());
         }
         let viewing = self.viewing.lock().unwrap().clone();
-        let mut heard = false;
+        let focused = viewing.focused && in_front();
+        for new in &mut news {
+            new.chat = self.store.canonical(&new.chat)?;
+        }
+        news.retain(|new| !self.store.muted(&new.chat).unwrap_or(false) && !(focused && viewing.chat.as_ref() == Some(&new.chat)));
+        let heard = !news.is_empty();
+        if focused {
+            news.clear(); // the chat list shows them
+        }
+        let chats: std::collections::HashSet<&str> = news.iter().map(|new| new.chat.as_str()).collect();
+        if chats.len() > MANY {
+            let names = chats.iter().take(3).map(|chat| self.store.title(chat)).collect::<Result<Vec<_>, _>>()?;
+            let (title, ctx) = (format!("New messages in {} chats", chats.len()), self.ctx.clone());
+            show("many", &title, &format!("{} and others", names.join(", ")), None, false, move |_: &str| crate::tray::show(&ctx))?;
+            news.clear();
+        }
         for new in news {
-            let chat = self.store.canonical(&new.chat)?;
-            if self.store.muted(&chat)? || (viewing.focused && viewing.chat.as_ref() == Some(&chat)) {
-                continue;
-            }
-            heard = true;
-            if viewing.focused {
-                continue; // the chat list shows it
-            }
+            let chat = new.chat;
             let title = self.store.title(&chat)?;
             let text = match (settings.preview, store::is_group(&chat)) {
                 (false, _) => "New message".into(),
@@ -64,7 +108,7 @@ impl Wa {
     }
 
     pub(crate) fn announce_call(self: &Arc<Self>, chat: &str, name: &str, kind: &str) {
-        if !settings::get().notify || self.viewing.lock().unwrap().focused {
+        if !settings::get().notify || (self.viewing.lock().unwrap().focused && in_front()) {
             return;
         }
         let (this, open) = (self.clone(), chat.to_owned());
@@ -138,6 +182,7 @@ mod toast {
     use windows::UI::Notifications::{ToastActivatedEventArgs, ToastNotification, ToastNotificationManager};
     use windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegSetKeyValueW};
     use windows::Win32::UI::Shell::{QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_QUIET_TIME, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
     use windows::core::{HSTRING, Interface};
 
     const ID: &str = "Varmite.MessageRS";
@@ -183,6 +228,14 @@ mod toast {
         let _ = ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(ID)).and_then(|n| n.Hide(&toast));
     }
 
+    /// Whether a window of this app is the one in use. Windows knows best: a minimized window hears of nothing for a while.
+    pub fn in_front() -> bool {
+        let mut process = 0;
+        // SAFETY: Windows accepts any window here, even one that is gone, and `process` outlives the call.
+        unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut process)) };
+        process == std::process::id()
+    }
+
     /// Whether a game, a film or a presentation fills the screen.
     pub fn busy() -> bool {
         // SAFETY: takes no input.
@@ -199,13 +252,16 @@ mod toast {
         Ok(())
     }
     pub fn hide(_: &str) {}
+    pub fn in_front() -> bool {
+        true
+    }
     pub fn busy() -> bool {
         false
     }
 }
 
-use toast::busy;
 pub use toast::hide;
+use toast::{busy, in_front};
 
 /// Call once at the start. Keeps the icon in `dir`.
 pub fn register(dir: &Path) {

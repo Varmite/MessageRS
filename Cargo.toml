@@ -1,6 +1,6 @@
 [package]
 name = "messagers"
-version = "1.1.6"
+version = "1.1.7"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/Varmite/MessageRS"
@@ -27,7 +27,7 @@ whatsapp-rust = { version = "0.9", features = ["voip"] }
 
 [target.'cfg(windows)'.dependencies]
 tray-icon = { version = "0.27", default-features = false }
-windows = { version = "0.62", features = ["Data_Xml_Dom", "Foundation", "UI_Notifications", "Win32_Foundation", "Win32_Security", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.62", features = ["Data_Xml_Dom", "Foundation", "UI_Notifications", "Win32_Foundation", "Win32_Security", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 # For `cargo run`: about 4 seconds after a small change.
 [profile.dev]

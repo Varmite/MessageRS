@@ -1,5 +1,6 @@
 //! Voice and video calls with one person or a group. The library carries the call; this connects it to the devices and the interface.
 use crate::av::{Camera, Mic, Screen, Speaker, Tone};
+use crate::notify::New;
 use crate::sound::{self, Ringing, Slot};
 use crate::store::{self, Msg};
 use crate::wa::{Error, Status, Wa};
@@ -674,8 +675,19 @@ impl Wa {
         }
         let ts = missed.timestamp.as_secs();
         let text = if video { "Missed video call" } else { "Missed call" };
+        let new = New { chat: chat.clone(), sender: sender.clone(), text: text.into() };
         let msg = Msg { id: missed.call_id.clone(), sender, ts, text: text.into(), status: store::CALL, ..Default::default() };
-        self.store.write(|tx| if tx.add_message(&chat, &msg)? { tx.touch_chat(&chat, None, ts, 1) } else { Ok(()) })?;
+        let added = self.store.write(|tx| {
+            let added = tx.add_message(&chat, &msg)?;
+            if added {
+                tx.touch_chat(&chat, None, ts, 1)?;
+            }
+            Ok(added)
+        })?;
+        if added {
+            // Not at once: the phone may have been the one to answer or decline.
+            self.tell_late(new);
+        }
         Ok(())
     }
 

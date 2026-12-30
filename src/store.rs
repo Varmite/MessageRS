@@ -398,6 +398,20 @@ impl Store {
         Ok(())
     }
 
+    pub fn unread(&self, chat: &str) -> Result<i64> {
+        let db = self.db();
+        Ok(db.query_row("SELECT unread FROM chats WHERE jid=?1", [canonical(&db, chat)?], |r| r.get(0)).optional()?.unwrap_or(0))
+    }
+
+    /// Unread messages in all chats that are not muted.
+    pub fn all_unread(&self) -> Result<i64> {
+        self.db().query_row(
+            "SELECT coalesce(sum(unread),0) FROM chats WHERE jid NOT IN (SELECT coalesce(l.pn,m.jid) FROM mutes m LEFT JOIN lids l ON l.lid=m.jid WHERE m.until>?1)",
+            [jiff::Timestamp::now().as_millisecond()],
+            |r| r.get(0),
+        )
+    }
+
     pub fn muted(&self, jid: &str) -> Result<bool> {
         let db = self.db();
         // The mute can be older than the pairing of a person's two ids.
@@ -668,6 +682,19 @@ mod tests {
         assert_eq!(s.chats("").unwrap().len(), 1);
         s.use_account("someone else").unwrap();
         assert!(s.chats("").unwrap().is_empty());
+    }
+
+    #[test]
+    fn muted_chats_do_not_count_as_unread() {
+        let s = store();
+        s.write(|tx| {
+            tx.touch_chat(PN, None, 1, 2)?;
+            tx.touch_chat("1@g.us", None, 1, 5)
+        })
+        .unwrap();
+        assert_eq!((s.all_unread().unwrap(), s.unread(PN).unwrap(), s.unread("none").unwrap()), (7, 2, 0));
+        s.mute("1@g.us", i64::MAX).unwrap();
+        assert_eq!(s.all_unread().unwrap(), 2);
     }
 
     #[test]

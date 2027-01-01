@@ -17,6 +17,8 @@ pub const PENDING: i64 = 0;
 pub const SENT: i64 = 1;
 pub const DELIVERED: i64 = 2;
 pub const READ: i64 = 3;
+/// Only people can have this one: a message that was played counts as read.
+pub const PLAYED: i64 = 4;
 /// A missed call, listed among the messages but unknown to the server as one.
 pub const CALL: i64 = 9;
 /// Deleted for everyone. Only a note about that is left.
@@ -47,6 +49,20 @@ pub struct Reaction {
     pub name: String,
     pub from_me: bool,
 }
+
+/// What one person did with a message of this account. The times are 0 until it happened.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Receipt {
+    pub jid: String,
+    pub name: String,
+    pub delivered: i64,
+    pub read: i64,
+    pub played: i64,
+}
+
+/// Keeps the first time of everything a person did.
+const FIRST_TIMES: &str = "ON CONFLICT(chat,id,person) DO UPDATE SET delivered=iif(delivered=0,excluded.delivered,delivered),
+    read=iif(read=0,excluded.read,read), played=iif(played=0,excluded.played,played)";
 
 /// Who asks to edit a message, or to delete it for everyone.
 pub enum Revoker<'a> {
@@ -125,6 +141,14 @@ impl Tx<'_> {
         for column in ["chat", "sender"] {
             c.execute(&format!("UPDATE OR REPLACE reactions SET {column}=?2 WHERE {column}=?1"), [lid, pn])?;
         }
+        c.execute(
+            &format!(
+                "INSERT INTO receipts SELECT iif(chat=?1,?2,chat),id,iif(person=?1,?2,person),delivered,read,played
+                 FROM receipts WHERE chat=?1 OR person=?1 {FIRST_TIMES}"
+            ),
+            [lid, pn],
+        )?;
+        c.execute("DELETE FROM receipts WHERE chat=?1 OR person=?1", [lid])?;
         c.execute(
             "INSERT INTO chats SELECT ?2,wire,name,ts,unread FROM chats WHERE jid=?1
              ON CONFLICT(jid) DO UPDATE SET ts=max(ts,excluded.ts), unread=unread+excluded.unread, wire=excluded.wire",
@@ -216,6 +240,7 @@ impl Tx<'_> {
         if allowed {
             c.execute("UPDATE messages SET text=?3, status=?4, media=NULL, edited=0 WHERE chat=?1 AND id=?2", params![chat, id, note, DELETED])?;
             c.execute("DELETE FROM reactions WHERE chat=?1 AND id=?2", [&chat, id])?;
+            c.execute("DELETE FROM receipts WHERE chat=?1 AND id=?2", [&chat, id])?;
         }
         Ok(())
     }
@@ -229,6 +254,7 @@ impl Tx<'_> {
             params![chat, id, HIDDEN],
         )?;
         self.0.execute("DELETE FROM reactions WHERE chat=?1 AND id=?2", [&chat, id])?;
+        self.0.execute("DELETE FROM receipts WHERE chat=?1 AND id=?2", [&chat, id])?;
         Ok(())
     }
 
@@ -273,6 +299,8 @@ impl Store {
              CREATE TABLE IF NOT EXISTS account(jid TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS reactions(chat TEXT NOT NULL, id TEXT NOT NULL, sender TEXT NOT NULL, emoji TEXT NOT NULL,
                  ts INTEGER NOT NULL, PRIMARY KEY(chat,id,sender));
+             CREATE TABLE IF NOT EXISTS receipts(chat TEXT NOT NULL, id TEXT NOT NULL, person TEXT NOT NULL, delivered INTEGER NOT NULL,
+                 read INTEGER NOT NULL, played INTEGER NOT NULL, PRIMARY KEY(chat,id,person)) WITHOUT ROWID;
              CREATE TABLE IF NOT EXISTS mutes(jid TEXT PRIMARY KEY, until INTEGER NOT NULL);",
         )?;
         // Databases made before media support lack this column.
@@ -305,7 +333,7 @@ impl Store {
             let switched = old.as_deref() != Some(jid);
             if switched {
                 tx.0.execute_batch(
-                    "DELETE FROM chats; DELETE FROM messages; DELETE FROM names; DELETE FROM lids; DELETE FROM reactions; DELETE FROM mutes; DELETE FROM account;",
+                    "DELETE FROM chats; DELETE FROM messages; DELETE FROM names; DELETE FROM lids; DELETE FROM reactions; DELETE FROM receipts; DELETE FROM mutes; DELETE FROM account;",
                 )?;
                 tx.0.execute("INSERT INTO account VALUES (?1)", [jid])?;
             }
@@ -334,7 +362,7 @@ impl Store {
         let mut old = self.messages(STATUS, usize::MAX >> 1, "")?;
         old.retain(|m| m.ts <= now - STATUS_LIFE);
         let db = self.db();
-        for table in ["messages", "reactions"] {
+        for table in ["messages", "reactions", "receipts"] {
             let mut delete = db.prepare(&format!("DELETE FROM {table} WHERE chat=?1 AND id=?2"))?;
             old.iter().try_for_each(|m| delete.execute([STATUS, &m.id]).map(drop))?;
         }
@@ -403,10 +431,41 @@ impl Store {
         Ok(())
     }
 
-    // shortcut: in groups the first member's receipt sets the ticks, needs per-member rows for "read by all".
-    pub fn receipt(&self, chat: &str, ids: &[String], status: i64) -> Result<()> {
+    /// Notes that `person` got, read or played these messages at the time `at`.
+    // shortcut: in groups the first member's receipt sets the ticks, count the rows of everyone for "read by all".
+    pub fn receipt(&self, chat: &str, person: &str, ids: &[String], status: i64, at: i64) -> Result<()> {
         let chat = canonical(&self.db(), chat)?;
-        ids.iter().try_for_each(|id| self.set_status(&chat, id, status))
+        let when = |what| if status == what { at } else { 0 };
+        self.write(|tx| {
+            let person = canonical(&tx.0, person)?;
+            let mut add = tx.0.prepare(&format!("INSERT INTO receipts VALUES (?1,?2,?3,?4,?5,?6) {FIRST_TIMES}"))?;
+            ids.iter().try_for_each(|id| add.execute(params![chat, id, person, when(DELIVERED), when(READ), when(PLAYED)]).map(drop))
+        })?;
+        ids.iter().try_for_each(|id| self.set_status(&chat, id, status.min(READ)))
+    }
+
+    /// Notes who a message went to, before anything is heard from them.
+    pub fn sent_to(&self, chat: &str, id: &str, people: &[String]) -> Result<()> {
+        self.write(|tx| {
+            let chat = canonical(&tx.0, chat)?;
+            let mut add = tx.0.prepare("INSERT OR IGNORE INTO receipts VALUES (?1,?2,?3,0,0,0)")?;
+            people.iter().try_for_each(|person| add.execute(params![chat, id, canonical(&tx.0, person)?]).map(drop))
+        })
+    }
+
+    /// Everyone a message went to, as far as known. Whoever did something last comes first.
+    pub fn receipts(&self, chat: &str, id: &str) -> Result<Vec<Receipt>> {
+        self.db()
+            .prepare(
+                "SELECT r.person,coalesce(n.saved,n.push),r.delivered,r.read,r.played FROM receipts r LEFT JOIN names n ON n.jid=r.person
+                 WHERE r.chat=?1 AND r.id=?2 ORDER BY max(r.delivered,r.read,r.played) DESC, lower(coalesce(n.saved,n.push,r.person))",
+            )?
+            .query_map([chat, id], |r| {
+                let jid: String = r.get(0)?;
+                let name = r.get::<_, Option<String>>(1)?.unwrap_or_else(|| fallback_name(&jid));
+                Ok(Receipt { name, jid, delivered: r.get(2)?, read: r.get(3)?, played: r.get(4)? })
+            })?
+            .collect()
     }
 
     /// Another device read this chat up to `ts`. What came later stays unread. Returns whether nothing is unread now.
@@ -661,6 +720,23 @@ mod tests {
             s.set_status(PN, "m", set).unwrap();
             assert_eq!(status(), want, "after setting {set}");
         }
+    }
+
+    #[test]
+    fn receipts_are_kept_per_person_and_follow_a_merge() {
+        let (s, group, ids) = (store(), "1@g.us", ["m".to_string()]);
+        s.write(|tx| tx.add_message(group, &msg("m", true, 1, "hi"))).unwrap();
+        s.sent_to(group, "m", &[LID.into(), "2@s.whatsapp.net".into()]).unwrap();
+        s.receipt(group, LID, &ids, DELIVERED, 5).unwrap();
+        s.receipt(group, PN, &ids, READ, 6).unwrap();
+        s.write(|tx| tx.link(LID, PN)).unwrap();
+        s.receipt(group, LID, &ids, READ, 9).unwrap();
+        s.receipt(group, LID, &ids, PLAYED, 9).unwrap();
+        let seen = || -> Vec<_> { s.receipts(group, "m").unwrap().into_iter().map(|r| (r.jid, r.delivered, r.read, r.played)).collect() };
+        assert_eq!(seen(), [(PN.into(), 5, 6, 9), ("2@s.whatsapp.net".into(), 0, 0, 0)]);
+        assert_eq!(s.messages(group, 1, "").unwrap()[0].status, READ);
+        s.write(|tx| tx.revoke(group, "m", Revoker::Me)).unwrap();
+        assert_eq!(seen(), []);
     }
 
     #[test]

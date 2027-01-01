@@ -14,7 +14,7 @@ pub struct Profile {
     failed: bool,
     /// What there is to read, with its name.
     facts: Vec<(&'static str, String)>,
-    members: Vec<Member>,
+    pub members: Vec<Member>,
     /// The About of a person, or the description of a group.
     about: String,
     /// Whether this account may change the group.
@@ -30,9 +30,9 @@ pub struct Edit {
 }
 
 #[derive(Clone)]
-struct Member {
-    jid: String,
-    name: String,
+pub struct Member {
+    pub jid: String,
+    pub name: String,
     admin: bool,
 }
 
@@ -363,7 +363,7 @@ impl App {
                 ui.add_space(4.0);
                 ui.spacing_mut().item_spacing.y = 2.0;
                 for member in &profile.members {
-                    if self.member(ui, member) {
+                    if self.person_row(ui, &member.jid, &member.name, member.admin, String::new) {
                         act = Some(Act::Person(member.jid.clone()));
                     }
                 }
@@ -479,24 +479,33 @@ impl App {
         }
     }
 
-    fn member(&self, ui: &mut egui::Ui, member: &Member) -> bool {
+    /// One person in a list, with a `note` below the name. Returns whether they were clicked.
+    pub fn person_row(&self, ui: &mut egui::Ui, jid: &str, name: &str, admin: bool, note: impl FnOnce() -> String) -> bool {
         let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::click());
         // A group can have a thousand members, each with a photo to load.
         if !ui.is_rect_visible(rect) {
             return false;
         }
-        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &member.name));
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
         if response.hovered() || response.has_focus() {
             ui.painter().rect_filled(rect, 10.0, c().raised);
         }
-        avatar(ui, pos2(rect.left() + 26.0, rect.center().y), 17.0, &member.name, &member.jid, self.photo(&member.jid));
+        avatar(ui, pos2(rect.left() + 26.0, rect.center().y), 17.0, name, jid, self.photo(jid));
         let mut right = rect.right() - 12.0;
-        if member.admin {
+        if admin {
             right = ui.painter().text(pos2(right, rect.center().y), Align2::RIGHT_CENTER, "Admin", FontId::proportional(12.0), c().accent).left() - 10.0;
         }
-        let name = egui::Rect::from_min_max(pos2(rect.left() + 54.0, rect.top()), pos2(right, rect.bottom()));
-        let mut place = ui.new_child(egui::UiBuilder::new().max_rect(name).layout(Layout::left_to_right(Align::Center)));
-        place.add(egui::Label::new(&member.name).truncate().selectable(false));
+        let note = note();
+        let middle = if note.is_empty() { rect.bottom() } else { rect.center().y + 5.0 };
+        let mut line = |text: RichText, top: f32, bottom: f32| {
+            let place = egui::Rect::from_min_max(pos2(rect.left() + 54.0, top), pos2(right, bottom));
+            let mut place = ui.new_child(egui::UiBuilder::new().max_rect(place).layout(Layout::left_to_right(Align::Center)));
+            place.add(egui::Label::new(text).truncate().selectable(false));
+        };
+        line(RichText::new(name), rect.top(), middle);
+        if !note.is_empty() {
+            line(RichText::new(note).size(12.5).color(c().muted), middle - 5.0, rect.bottom() - 2.0);
+        }
         response.clicked()
     }
 }

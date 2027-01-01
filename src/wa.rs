@@ -564,6 +564,9 @@ impl Wa {
         // Whoever sent something is no longer typing it.
         for m in batch {
             let chat = self.store.canonical(&m.info.source.chat.to_non_ad_string())?;
+            if m.info.source.is_from_me && describe(&m.message).is_some() {
+                self.rt.spawn(self.clone().note_members(chat.clone(), m.info.id.to_string()));
+            }
             self.typing.lock().unwrap().remove(&(chat, m.info.source.sender.to_non_ad_string()));
         }
         self.changed();
@@ -705,8 +708,18 @@ impl Wa {
                     ReceiptType::ReadSelf => self.seen_elsewhere(&chat, self.store.read_elsewhere(&chat, &ids, r.timestamp.as_secs())?)?,
                     ReceiptType::Read if r.source.is_from_me => self.seen_elsewhere(&chat, self.store.read_elsewhere(&chat, &ids, r.timestamp.as_secs())?)?,
                     _ if r.source.is_from_me => return Ok(()),
-                    ReceiptType::Delivered => self.store.receipt(&chat, &ids, store::DELIVERED)?,
-                    ReceiptType::Read | ReceiptType::Played => self.store.receipt(&chat, &ids, READ)?,
+                    ReceiptType::Delivered | ReceiptType::Read | ReceiptType::Played => {
+                        let person = r.source.sender.to_non_ad_string();
+                        if let Some(other) = r.source.sender_alt.as_ref().map(|jid| jid.to_non_ad_string()) {
+                            self.store.write(|tx| tx.link(&person, &other).and_then(|()| tx.link(&other, &person)))?;
+                        }
+                        let status = match r.r#type {
+                            ReceiptType::Delivered => store::DELIVERED,
+                            ReceiptType::Read => READ,
+                            _ => store::PLAYED,
+                        };
+                        self.store.receipt(&chat, &person, &ids, status, r.timestamp.as_secs())?;
+                    }
                     _ => return Ok(()),
                 }
             }
@@ -1088,12 +1101,30 @@ impl Wa {
                 store::FAILED
             }
         };
+        if status == store::SENT {
+            self.rt.spawn(self.clone().note_members(chat.clone(), id.to_string()));
+        }
         // Learning the contact's phone number meanwhile moves the chat to a new key.
         let chat = self.store.canonical(&chat).unwrap_or(chat);
         if let Err(e) = self.store.set_status(&chat, id.as_ref(), status) {
             eprintln!("could not save the send result: {e}");
         }
         self.changed();
+    }
+
+    /// Notes who is in a group when a message goes there, as people join and leave later.
+    async fn note_members(self: Arc<Self>, chat: String, id: String) {
+        let Some(client) = self.client().filter(|_| store::is_group(&chat)) else { return };
+        let noted = async {
+            let own = [client.pn(), client.lid()].map(|jid| jid.map(|jid| jid.to_non_ad_string()));
+            let group = client.groups().routing_info(&chat.parse()?).await?;
+            let people: Vec<String> = group.participants.iter().map(|p| p.to_non_ad_string()).filter(|p| !own.contains(&Some(p.clone()))).collect();
+            Ok::<_, Error>(self.store.sent_to(&chat, &id, &people)?)
+        };
+        match noted.await {
+            Ok(()) => self.changed(),
+            Err(e) => eprintln!("could not note who a message went to: {e}"),
+        }
     }
 
     async fn upload_and_send(&self, client: &Arc<Client>, chat: &str, id: &MessageId, mut message: wa::Message) -> Result<(), Error> {

@@ -246,6 +246,9 @@ impl App {
         });
         self.reload_messages()?;
         self.reload_statuses()?;
+        if let (Some(actions::Dialog::Info { id, people }), Some(open)) = (&mut self.dialog, &self.open) {
+            *people = self.store.receipts(open, id)?;
+        }
         self.textures.tidy();
         self.reloaded = Instant::now();
         Ok(())

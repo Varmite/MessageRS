@@ -2,7 +2,7 @@
 use crate::ffmpeg;
 use crate::profile::Act;
 use crate::settings::Page;
-use crate::store::{self, Chat, Msg};
+use crate::store::{self, Chat, Msg, Receipt};
 use crate::theme::c;
 use crate::wa::{Row, editable};
 use crate::{App, bold, card, chat_row, emoji_picker, icon_button, icons};
@@ -29,6 +29,11 @@ pub enum Dialog {
     Settings(Page),
     /// About this person or group.
     Profile(String),
+    /// Who got, read and played a message of this account.
+    Info {
+        id: String,
+        people: Vec<Receipt>,
+    },
     Delete(Vec<String>),
     DeleteStatus(String),
     Forward {
@@ -47,6 +52,19 @@ fn delivered(m: &Msg) -> bool {
 /// Whether these can still be deleted for everyone, at the time `now`.
 fn for_everyone(msgs: &[Msg], now: i64) -> bool {
     !msgs.is_empty() && msgs.iter().all(|m| m.from_me && delivered(m) && now - m.ts < DELETE_WINDOW)
+}
+
+/// What is known about one person and a message, as one line.
+fn note(r: &Receipt) -> String {
+    let times = [("Delivered", r.delivered), ("Read", r.read), ("Played", r.played)];
+    let times: Vec<_> = times.iter().filter(|(_, at)| *at > 0).map(|(what, at)| format!("{what} {}", when(*at))).collect();
+    times.join("  ·  ")
+}
+
+/// Short, so that three of them fit next to each other.
+fn when(at: i64) -> String {
+    let (date, time) = crate::local(at);
+    if crate::day_label(date) == "Today" { time } else { format!("{} {time}", date.strftime("%d/%m")) }
 }
 
 fn item(ui: &mut egui::Ui, icon: &str, text: &str) -> bool {
@@ -77,7 +95,7 @@ impl App {
         let (id, m) = (menu.id.clone(), &row.msg);
         let (mut open, mut done, mut more) = (true, false, menu.emoji);
         let mut emoji = None;
-        let (mut answer, mut edit, mut dialog, mut save, mut select) = (false, false, None, false, false);
+        let (mut answer, mut edit, mut info, mut dialog, mut save, mut select) = (false, false, false, None, false, false);
         egui::Popup::new(egui::Id::unique("message menu"), ui.ctx().clone(), menu.at, ui.layer_id())
             .kind(egui::PopupKind::Menu)
             .open_bool(&mut open)
@@ -119,6 +137,7 @@ impl App {
                     done = true;
                 }
                 save = row.media.is_some() && item(ui, icons::DOWNLOAD_SIMPLE, "Save as");
+                info = m.from_me && delivered(m) && item(ui, icons::INFO, "Info");
                 select = item(ui, icons::CHECK_SQUARE, "Select");
                 if item(ui, icons::TRASH, "Delete") {
                     dialog = Some(true);
@@ -134,6 +153,9 @@ impl App {
             let draft = self.drafts.insert(jid.to_owned(), words).unwrap_or_default();
             self.editing = Some((m, draft));
         }
+        if info {
+            self.start_info(jid, &id);
+        }
         if save {
             self.save(vec![id.clone()]);
         }
@@ -148,11 +170,85 @@ impl App {
             Some(false) => self.start_forward(vec![id]),
             None => {}
         }
-        if !open || done || answer || edit || save || select || emoji.is_some() || dialog.is_some() {
+        if !open || done || answer || edit || info || save || select || emoji.is_some() || dialog.is_some() {
             self.menu = None;
         } else if let Some(menu) = &mut self.menu {
             menu.emoji = more;
         }
+    }
+
+    fn start_info(&mut self, jid: &str, id: &str) {
+        if store::is_group(jid) {
+            // Names and photos of members who never wrote anything come with it.
+            self.wa.load_profile(jid);
+        }
+        match self.store.receipts(jid, id) {
+            Ok(people) => self.dialog = Some(Dialog::Info { id: id.to_owned(), people }),
+            Err(e) => self.error = Some(e.to_string()),
+        }
+    }
+
+    /// Returns whether to close it, and whose profile to open.
+    fn info_page(&self, ui: &mut egui::Ui, jid: &str, id: &str, people: &[Receipt]) -> (bool, Option<Act>) {
+        let Some(m) = self.rows.iter().map(|r| &r.msg).find(|m| m.id == id) else { return (true, None) };
+        let (group, own) = (store::is_group(jid), self.wa.own().as_deref() == Some(jid));
+        let silent = people.iter().all(|r| r.delivered + r.read + r.played == 0);
+        let mut people = people.to_vec();
+        let nobody = |jid: &str, name: &str| Receipt { jid: jid.into(), name: name.into(), delivered: 0, read: 0, played: 0 };
+        let title = if own { "yourself".into() } else { self.store.title(jid).unwrap_or_else(|_| store::fallback_name(jid)) };
+        if people.is_empty() && group {
+            // Older messages have no list of their own, so it shows who is in the group now.
+            people.extend(self.wa.profile(jid).members.iter().filter(|p| p.name != "You").map(|p| nobody(&p.jid, &p.name)));
+        } else if people.is_empty() && !own {
+            people.push(nobody(jid, &title));
+        }
+        ui.set_width(464.0);
+        ui.label(RichText::new("Message info").font(bold(18.0)));
+        ui.add_space(8.0);
+        let (date, time) = crate::local(m.ts);
+        ui.label(RichText::new(format!("Sent {} at {time}", crate::day_label(date).trim().replace("Today", "today").replace("Yesterday", "yesterday"))));
+        let to = if group && !people.is_empty() {
+            format!("To {title}, {}", if people.len() == 1 { "1 person".into() } else { format!("{} people", people.len()) })
+        } else {
+            format!("To {title}")
+        };
+        ui.add(egui::Label::new(RichText::new(to).color(c().muted)).truncate());
+        let mut act = None;
+        // A chat with one person says what the ticks say, even when the time is not known.
+        let known = if group { store::SENT } else { m.status };
+        let reached = |r: &Receipt| match r {
+            r if r.played > 0 => store::PLAYED,
+            r if r.read > 0 => store::READ,
+            r if r.delivered > 0 => store::DELIVERED,
+            _ => store::SENT,
+        };
+        let high = (ui.ctx().content_rect().height() - 260.0).max(150.0);
+        egui::ScrollArea::vertical().max_height(high).min_scrolled_height(high).auto_shrink([false, true]).show(ui, |ui| {
+            let parts = [(store::PLAYED, "Played by"), (store::READ, "Read by"), (store::DELIVERED, "Delivered to"), (store::SENT, "Sent to")];
+            for (step, heading) in parts {
+                let part: Vec<&Receipt> = people.iter().filter(|r| reached(r).max(known) == step).collect();
+                if part.is_empty() {
+                    continue;
+                }
+                ui.add_space(16.0);
+                ui.label(RichText::new(if part.len() > 1 { format!("{heading} {}", part.len()) } else { heading.into() }).font(bold(14.0)));
+                ui.add_space(4.0);
+                ui.spacing_mut().item_spacing.y = 2.0;
+                for r in part {
+                    if self.person_row(ui, &r.jid, &r.name, false, || note(r)) {
+                        act = Some(Act::Person(r.jid.clone()));
+                    }
+                }
+            }
+            if silent && !own && m.status > store::SENT {
+                ui.add_space(12.0);
+                let text = "MessageRS has no times for this message. Your phone may still show them.";
+                ui.add(egui::Label::new(RichText::new(text).size(13.0).color(c().muted)).wrap());
+            }
+        });
+        ui.add_space(16.0);
+        let close = ui.vertical_centered(|ui| ui.add(egui::Button::new("Close").min_size(vec2(ui.available_width(), 38.0))).clicked()).inner;
+        (close, act)
     }
 
     fn start_forward(&mut self, ids: Vec<String>) {
@@ -229,6 +325,7 @@ impl App {
             }
             Dialog::Settings(page) => close = self.settings_page(ui, page, &mut next),
             Dialog::Profile(jid) => (close, act) = self.profile_page(ui, jid),
+            Dialog::Info { id, people } => (close, act) = self.info_page(ui, &jid, id, people),
             Dialog::DeleteStatus(id) => close = self.delete_status_dialog(ui, id),
             Dialog::Delete(ids) => {
                 let msgs = self.msgs(ids);

@@ -1911,8 +1911,23 @@ fn run(drawing: Drawing) -> eframe::Result {
     eframe::run_native("MessageRS", options, Box::new(|cc| Ok(Box::new(App::new(cc)?))))
 }
 
+/// Starts over once it is large.
+fn log_file(dir: &std::path::Path) -> std::io::Result<std::fs::File> {
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join("log.txt");
+    let large = std::fs::metadata(&path).is_ok_and(|m| m.len() > 2 << 20);
+    std::fs::OpenOptions::new().create(true).write(true).append(!large).truncate(large).open(path)
+}
+
 fn main() -> eframe::Result {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+    let mut log = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn,whatsapp_rust=info,whatsapp_rust::pdo=debug"));
+    // The installed app has no console, and without this nobody could tell what went wrong.
+    if !cfg!(debug_assertions)
+        && let Some(file) = data_dir().and_then(|dir| log_file(&dir).ok())
+    {
+        log.target(env_logger::Target::Pipe(Box::new(file)));
+    }
+    log.init();
     if let Some(dir) = data_dir() {
         settings::open(&dir);
     }

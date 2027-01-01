@@ -15,17 +15,16 @@ use whatsapp_rust::features::PresencePolicy;
 use whatsapp_rust::prelude::*;
 use whatsapp_rust::types::events::{DecryptFailMode, UnavailableType};
 use whatsapp_rust::types::message::EditAttribute;
-use whatsapp_rust::types::message::EncMediaType;
+use whatsapp_rust::types::message::{EncMediaType, MessageSource};
 use whatsapp_rust::types::presence::{ChatActivity, PresenceStatus, ReceiptType};
 use whatsapp_rust::wacore::download::{Downloadable, MediaType};
 use whatsapp_rust::wacore::iq::contacts::ProfilePictureLookup;
 use whatsapp_rust::wacore::net::HttpRequest;
 use whatsapp_rust::wacore::proto_helpers::build_quote_context;
-use whatsapp_rust::wacore_binary::Node;
 use whatsapp_rust::waproto::codec;
 use whatsapp_rust::waproto::whatsapp::message::{pin_in_chat_message, protocol_message};
 use whatsapp_rust::{AppStateResyncMode, InboundDurabilityHook, ProfilePictureRequest, ProfilePictureTarget, ProfilePictureType};
-use whatsapp_rust::{MessageRef, NodeBuilder, PinDuration, RetryReason, RetryRequestOptions, RevokeType, StatusSendOptions, WAPatchName};
+use whatsapp_rust::{MessageRef, PinDuration, RevokeType, StatusSendOptions, WAPatchName};
 
 #[derive(Clone, PartialEq)]
 pub enum Status {
@@ -121,8 +120,8 @@ pub struct Wa {
     typing: Mutex<HashMap<(String, String), (ChatActivity, Instant)>>,
     /// Who is online, and otherwise when they were last, for those who share it.
     presence: Mutex<HashMap<String, Presence>>,
-    /// Messages the phone was asked to send again since the app started, and when it last got new keys for that.
-    asked: Mutex<(HashSet<String>, Option<Instant>)>,
+    /// Messages the phone was asked for since the app started, and when the session with it was last renewed.
+    asked: tokio::sync::Mutex<(HashSet<String>, Option<Instant>)>,
     /// Messages to notify about once it is clear that they are still unread, by chat.
     pub(crate) late: Mutex<HashMap<String, New>>,
     /// Whether others were told that this account is online, and when. `None` after connecting.
@@ -253,11 +252,6 @@ fn apply_edit(tx: &store::Tx, chat: &str, id: &str, by: Revoker, at: i64, edited
         let new = whole(old).and_then(|m| reword(&m, words)).unwrap_or_else(|| edited.clone());
         Some((describe(&new)?, keep_bytes(&new)))
     })
-}
-
-/// A message as the server delivers it when this account's phone sent it to someone, without its content.
-fn fanout(from: &Jid, recipient: &Jid, id: &str, ts: i64) -> Node {
-    NodeBuilder::new("message").attr("id", id).attr("from", from).attr("recipient", recipient).attr("t", ts).attr("type", "text").build()
 }
 
 /// The id of the message that this one pins or unpins, and until when, in seconds.
@@ -522,7 +516,7 @@ impl Wa {
             files: Mutex::default(),
             typing: Mutex::default(),
             presence: Mutex::default(),
-            asked: Mutex::default(),
+            asked: Default::default(),
             late: Mutex::default(),
             announced: Mutex::default(),
             notice: Mutex::default(),
@@ -670,8 +664,8 @@ impl Wa {
                     WAITING.into()
                 };
                 let src = &m.info.source;
-                if let (true, true, Some(recipient)) = (text == WAITING, src.is_self_fanout(), &src.recipient) {
-                    self.rt.spawn(self.clone().ask_again(fanout(&src.sender, recipient, &m.info.id, m.info.timestamp.as_secs()), m.info.id.to_string()));
+                if text == WAITING && src.is_self_fanout() {
+                    self.rt.spawn(self.clone().ask_phone(m.info.clone(), true));
                 }
                 let new = New { chat: src.chat.to_non_ad_string(), sender: src.sender.to_non_ad_string(), text: text.clone() };
                 if self.store.write(|tx| incoming(tx, &m.info, text, None))? && !src.is_from_me {
@@ -782,45 +776,44 @@ impl Wa {
         Ok(())
     }
 
-    /// Asks the phone for a message of this account again that could not be decrypted.
+    /// Asks the phone for the content of a message of this account that could not be decrypted.
     /// The library only does so for messages of others, so without this a broken session with the phone stays broken.
-    async fn ask_again(self: Arc<Self>, message: Node, id: String) {
-        /// One set of keys gives the phone a new session, which the requests after it can use as well.
-        const KEYS: Duration = Duration::from_secs(60);
+    async fn ask_phone(self: Arc<Self>, message: Arc<MessageInfo>, broken: bool) {
+        /// Time for the phone to take up the new session.
+        const REST: Duration = Duration::from_secs(600);
         let Some(client) = self.client() else { return };
-        let keys = {
-            let (ids, last) = &mut *self.asked.lock().unwrap();
-            if !ids.insert(id.clone()) {
-                return;
+        // Held until the end, so that nothing is asked over the old session meanwhile.
+        let (ids, last) = &mut *self.asked.lock().await;
+        if ids.contains(message.id.as_str()) {
+            return;
+        }
+        if broken && last.is_none_or(|at| at.elapsed() > REST) {
+            // The phone may be unable to read this side, too. Without a session, the next request opens a new one from the phone's public keys.
+            let own: Vec<Jid> = [client.pn(), client.lid()].into_iter().flatten().map(|jid| jid.to_non_ad()).collect();
+            if let Err(e) = client.signal().delete_sessions(&own).await {
+                return eprintln!("could not drop the session with the phone: {e}");
             }
-            let due = last.is_none_or(|at| at.elapsed() > KEYS);
-            if due {
-                *last = Some(Instant::now());
-            }
-            due
-        };
-        let options = RetryRequestOptions::new().with_reason(RetryReason::BadMac).with_force_include_keys(keys);
-        if let Err(e) = client.request_message_retry(&message.as_node_ref(), options).await {
-            eprintln!("could not ask the phone for a message again: {e}");
-            let (ids, last) = &mut *self.asked.lock().unwrap();
-            ids.remove(&id);
-            if keys {
-                *last = None;
-            }
+            *last = Some(Instant::now());
+        }
+        match client.send_pdo_placeholder_resend_request(&message).await {
+            Ok(()) => drop(ids.insert(message.id.to_string())),
+            Err(e) => eprintln!("could not ask the phone for a message: {e}"),
         }
     }
 
     /// Asks for everything that is still waiting, as far back as the phone answers.
     async fn ask_for_waiting(self: Arc<Self>) {
-        let waiting = match self.store.waiting(now().as_secs() as i64 - 14 * 24 * 3600) {
-            Ok(waiting) => waiting,
+        let found = self.store.waiting(now().as_secs() as i64 - 14 * 24 * 3600).and_then(|waiting| Ok((waiting, self.store.phone_unreadable()?)));
+        let (waiting, broken) = match found {
+            Ok(found) => found,
             Err(e) => return eprintln!("could not look for waiting messages: {e}"),
         };
         for (chat, sender, id, ts) in waiting {
-            if let (Ok(chat), Ok(sender)) = (chat.parse(), sender.parse()) {
-                self.clone().ask_again(fanout(&sender, &chat, &id, ts), id).await;
-                tokio::time::sleep(Duration::from_millis(500)).await;
-            }
+            let (Ok(chat), Ok(sender), Ok(id)) = (chat.parse::<Jid>(), sender.parse(), id.parse()) else { continue };
+            let source = MessageSource { chat: chat.clone(), sender, is_from_me: true, recipient: Some(chat), ..Default::default() };
+            let timestamp = whatsapp_rust::Timestamp::from_secs(ts).unwrap_or_default();
+            self.clone().ask_phone(Arc::new(MessageInfo { id, source, timestamp, ..Default::default() }), broken).await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
         }
     }
 
@@ -1611,15 +1604,6 @@ impl Wa {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_message_is_asked_for_as_one_of_the_phone() {
-        let (own, own_lid, friend): (Jid, Jid, Jid) = ("1@s.whatsapp.net".parse().unwrap(), "9@lid".parse().unwrap(), "5@lid".parse().unwrap());
-        let node = fanout(&own_lid, &friend, "M", 7);
-        let info = whatsapp_rust::wacore::messages::parse_message_info(&node.as_node_ref(), &own, Some(&own_lid)).unwrap();
-        assert!(info.source.is_self_fanout());
-        assert_eq!((info.id.as_str(), info.timestamp.as_secs(), info.source.recipient.as_ref()), ("M", 7, Some(&friend)));
-    }
 
     #[test]
     fn a_pin_names_its_message_and_its_end() {

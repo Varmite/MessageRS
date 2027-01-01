@@ -460,6 +460,16 @@ impl Store {
             .collect()
     }
 
+    /// Whether the newest message that the phone sent to a person could not be read, so that the session with the phone is broken.
+    pub fn phone_unreadable(&self) -> Result<bool> {
+        let newest = self.db().query_row(
+            "SELECT text=?1 FROM messages WHERE from_me=1 AND sender<>'' AND chat NOT LIKE '%@g.us' AND chat<>?2 AND status<9 ORDER BY ts DESC LIMIT 1",
+            [WAITING, STATUS],
+            |r| r.get(0),
+        );
+        Ok(newest.optional()?.unwrap_or(false))
+    }
+
     /// Messages still pending when the app last closed never got an answer from the server.
     pub fn fail_pending(&self) -> Result<()> {
         self.db().execute("UPDATE messages SET status=?1 WHERE from_me=1 AND status=?2", [FAILED, PENDING])?;
@@ -882,12 +892,14 @@ mod tests {
             tx.link(LID, PN)?;
             tx.add_message(PN, &msg("old", true, 1, WAITING))?;
             tx.add_message(PN, &msg("lost", true, 5, WAITING))?;
-            tx.add_message(PN, &msg("fine", true, 6, "hi"))?;
             tx.add_message(PN, &msg("theirs", false, 7, WAITING))?;
             tx.add_message("1@g.us", &msg("group", true, 8, WAITING))
         })
         .unwrap();
         assert_eq!(s.waiting(1).unwrap(), [(LID.into(), LID.into(), "lost".into(), 5)]);
+        assert!(s.phone_unreadable().unwrap());
+        s.write(|tx| tx.add_message(PN, &msg("fine", true, 9, "hi"))).unwrap();
+        assert!(!s.phone_unreadable().unwrap(), "the session works again");
     }
 
     #[test]

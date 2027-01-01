@@ -488,7 +488,7 @@ impl App {
             };
             ui.label(RichText::new(note).color(c().muted));
         }
-        let mut clicked = None;
+        let (mut clicked, mut pin) = (None, None);
         let typing = self.wa.typing();
         if !typing.is_empty() {
             ui.ctx().request_repaint_after(Duration::from_secs(1)); // to notice when it ends
@@ -497,11 +497,28 @@ impl App {
         egui::ScrollArea::vertical().auto_shrink(false).show_rows(ui, ROW, self.chats.len(), |ui, rows| {
             for chat in &self.chats[rows] {
                 let typing = typing.get(&chat.jid).map(String::as_str);
-                if chat_row(ui, chat, self.photo(&chat.jid), self.open.as_ref() == Some(&chat.jid), typing).clicked() {
+                let row = chat_row(ui, chat, self.photo(&chat.jid), self.open.as_ref() == Some(&chat.jid), typing);
+                if row.clicked() {
                     clicked = Some(chat.jid.clone());
+                }
+                // Contacts without a chat are only listed while searching.
+                if chat.ts > 0 || chat.pinned {
+                    row.context_menu(|ui| {
+                        ui.set_width(180.0);
+                        let (icon, label) = if chat.pinned { (icons::PUSH_PIN_SLASH, "Unpin chat") } else { (icons::PUSH_PIN, "Pin chat") };
+                        if actions::item(ui, icon, label) {
+                            pin = Some((chat.jid.clone(), !chat.pinned));
+                            ui.close();
+                        }
+                    });
                 }
             }
         });
+        if let Some((jid, on)) = pin
+            && let Err(e) = self.wa.pin_chat(&jid, on)
+        {
+            self.wa.say(e.to_string());
+        }
         if let Some(jid) = clicked {
             self.select(jid);
         }
@@ -1201,7 +1218,10 @@ fn tick(status: i64, plain: Color32) -> (&'static str, Color32, &'static str) {
 
 fn chat_row(ui: &mut egui::Ui, chat: &Chat, photo: Option<egui::TextureHandle>, selected: bool, typing: Option<&str>) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::click());
-    let label = if chat.unread > 0 { format!("{}, {} unread", chat.name, chat.unread) } else { chat.name.clone() };
+    let mut label = if chat.unread > 0 { format!("{}, {} unread", chat.name, chat.unread) } else { chat.name.clone() };
+    if chat.pinned {
+        label += ", pinned";
+    }
     response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, &label));
     if selected || response.hovered() || response.has_focus() {
         let fill = if selected { c().raised } else { c().raised.gamma_multiply(0.5) };
@@ -1240,14 +1260,24 @@ fn chat_row(ui: &mut egui::Ui, chat: &Chat, photo: Option<egui::TextureHandle>, 
     put(
         start,
         47.0,
-        line(typing.unwrap_or(&chat.preview), FontId::proportional(13.5), if typing.is_some() { c().accent } else { c().muted }, right - start - 34.0),
+        line(
+            typing.unwrap_or(&chat.preview),
+            FontId::proportional(13.5),
+            if typing.is_some() { c().accent } else { c().muted },
+            right - start - if chat.pinned { 54.0 } else { 34.0 },
+        ),
     );
+    let mut end = right;
     if chat.unread > 0 {
         let badge = line(&chat.unread.to_string(), bold(11.0), c().on_fill, 40.0);
         let size = vec2((badge.size().x + 10.0).max(18.0), 18.0);
         let pill = egui::Rect::from_min_size(pos2(right - size.x, rect.top() + 38.0), size);
         ui.painter().rect_filled(pill, 9.0, c().fill);
         ui.painter().galley(pill.center() - badge.size() / 2.0, badge, c().on_fill);
+        end = pill.left() - 6.0;
+    }
+    if chat.pinned {
+        put(end - 15.0, 47.0, line(icons::PUSH_PIN, FontId::proportional(15.0), c().muted, 20.0));
     }
     response
 }

@@ -69,7 +69,8 @@ fn when(at: i64) -> String {
     if crate::day_label(date) == "Today" { time } else { format!("{} {time}", date.strftime("%d/%m")) }
 }
 
-fn item(ui: &mut egui::Ui, icon: &str, text: &str) -> bool {
+/// One entry of a menu.
+pub fn item(ui: &mut egui::Ui, icon: &str, text: &str) -> bool {
     let button = egui::Button::new(RichText::new(format!("{icon}   {text}")).size(14.0)).frame_when_inactive(false).corner_radius(8);
     let button = ui.add(button.min_size(vec2(ui.available_width(), 34.0)));
     button.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, text));

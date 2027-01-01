@@ -21,10 +21,11 @@ use whatsapp_rust::wacore::download::{Downloadable, MediaType};
 use whatsapp_rust::wacore::iq::contacts::ProfilePictureLookup;
 use whatsapp_rust::wacore::net::HttpRequest;
 use whatsapp_rust::wacore::proto_helpers::build_quote_context;
+use whatsapp_rust::wacore_binary::Node;
 use whatsapp_rust::waproto::codec;
 use whatsapp_rust::waproto::whatsapp::message::{pin_in_chat_message, protocol_message};
-use whatsapp_rust::{InboundDurabilityHook, ProfilePictureRequest, ProfilePictureTarget, ProfilePictureType};
-use whatsapp_rust::{MessageRef, PinDuration, RevokeType, StatusSendOptions};
+use whatsapp_rust::{AppStateResyncMode, InboundDurabilityHook, ProfilePictureRequest, ProfilePictureTarget, ProfilePictureType};
+use whatsapp_rust::{MessageRef, NodeBuilder, PinDuration, RetryReason, RetryRequestOptions, RevokeType, StatusSendOptions, WAPatchName};
 
 #[derive(Clone, PartialEq)]
 pub enum Status {
@@ -120,6 +121,8 @@ pub struct Wa {
     typing: Mutex<HashMap<(String, String), (ChatActivity, Instant)>>,
     /// Who is online, and otherwise when they were last, for those who share it.
     presence: Mutex<HashMap<String, Presence>>,
+    /// Messages the phone was asked to send again since the app started, and when it last got new keys for that.
+    asked: Mutex<(HashSet<String>, Option<Instant>)>,
     /// Messages to notify about once it is clear that they are still unread, by chat.
     pub(crate) late: Mutex<HashMap<String, New>>,
     /// Whether others were told that this account is online, and when. `None` after connecting.
@@ -252,6 +255,11 @@ fn apply_edit(tx: &store::Tx, chat: &str, id: &str, by: Revoker, at: i64, edited
     })
 }
 
+/// A message as the server delivers it when this account's phone sent it to someone, without its content.
+fn fanout(from: &Jid, recipient: &Jid, id: &str, ts: i64) -> Node {
+    NodeBuilder::new("message").attr("id", id).attr("from", from).attr("recipient", recipient).attr("t", ts).attr("type", "text").build()
+}
+
 /// The id of the message that this one pins or unpins, and until when, in seconds.
 fn pin_of(message: &wa::Message, at: i64) -> Option<(&str, i64)> {
     let base = message.get_base_message();
@@ -354,6 +362,9 @@ fn history(store: &Store, sync: &whatsapp_rust::types::events::LazyHistorySync) 
                 if let (Some(lid), Some(pn)) = (lid, pn) {
                     tx.link(lid, pn)?;
                 }
+            }
+            if let Some(at) = conv.pinned.filter(|at| *at > 0) {
+                tx.was_pinned(&conv.id, i64::from(at) * 1000)?;
             }
             let (mut last, mut added) = (0, 0);
             // The phone lists the newest message first.
@@ -511,6 +522,7 @@ impl Wa {
             files: Mutex::default(),
             typing: Mutex::default(),
             presence: Mutex::default(),
+            asked: Mutex::default(),
             late: Mutex::default(),
             announced: Mutex::default(),
             notice: Mutex::default(),
@@ -634,6 +646,8 @@ impl Wa {
                 *self.announced.lock().unwrap() = None;
                 self.set_status(Status::Online);
                 self.rt.spawn(self.clone().load_groups());
+                self.rt.spawn(self.clone().load_pinned());
+                self.rt.spawn(self.clone().ask_for_waiting());
             }
             Event::Disconnected(_) => self.set_status(Status::Offline),
             Event::LoggedOut(_) => {
@@ -656,6 +670,9 @@ impl Wa {
                     WAITING.into()
                 };
                 let src = &m.info.source;
+                if let (true, true, Some(recipient)) = (text == WAITING, src.is_self_fanout(), &src.recipient) {
+                    self.rt.spawn(self.clone().ask_again(fanout(&src.sender, recipient, &m.info.id, m.info.timestamp.as_secs()), m.info.id.to_string()));
+                }
                 let new = New { chat: src.chat.to_non_ad_string(), sender: src.sender.to_non_ad_string(), text: text.clone() };
                 if self.store.write(|tx| incoming(tx, &m.info, text, None))? && !src.is_from_me {
                     if new.text == WAITING {
@@ -714,6 +731,10 @@ impl Wa {
                 let chat = m.jid.to_non_ad_string();
                 self.seen_elsewhere(&chat, self.store.read_until(&chat, at.as_secs())?)?;
             }
+            Event::PinUpdate(p) => {
+                let at = if p.action.pinned == Some(true) { p.timestamp.as_millis().max(1) } else { 0 };
+                self.store.pin_chat(&p.jid.to_non_ad_string(), at)?;
+            }
             Event::MuteUpdate(m) => {
                 let until = match (m.action.muted, m.action.mute_end_timestamp) {
                     (Some(true), Some(until)) if until > 0 => until,
@@ -758,6 +779,88 @@ impl Wa {
             _ => return Ok(()),
         }
         self.changed();
+        Ok(())
+    }
+
+    /// Asks the phone for a message of this account again that could not be decrypted.
+    /// The library only does so for messages of others, so without this a broken session with the phone stays broken.
+    async fn ask_again(self: Arc<Self>, message: Node, id: String) {
+        /// One set of keys gives the phone a new session, which the requests after it can use as well.
+        const KEYS: Duration = Duration::from_secs(60);
+        let Some(client) = self.client() else { return };
+        let keys = {
+            let (ids, last) = &mut *self.asked.lock().unwrap();
+            if !ids.insert(id.clone()) {
+                return;
+            }
+            let due = last.is_none_or(|at| at.elapsed() > KEYS);
+            if due {
+                *last = Some(Instant::now());
+            }
+            due
+        };
+        let options = RetryRequestOptions::new().with_reason(RetryReason::BadMac).with_force_include_keys(keys);
+        if let Err(e) = client.request_message_retry(&message.as_node_ref(), options).await {
+            eprintln!("could not ask the phone for a message again: {e}");
+            let (ids, last) = &mut *self.asked.lock().unwrap();
+            ids.remove(&id);
+            if keys {
+                *last = None;
+            }
+        }
+    }
+
+    /// Asks for everything that is still waiting, as far back as the phone answers.
+    async fn ask_for_waiting(self: Arc<Self>) {
+        let waiting = match self.store.waiting(now().as_secs() as i64 - 14 * 24 * 3600) {
+            Ok(waiting) => waiting,
+            Err(e) => return eprintln!("could not look for waiting messages: {e}"),
+        };
+        for (chat, sender, id, ts) in waiting {
+            if let (Ok(chat), Ok(sender)) = (chat.parse(), sender.parse()) {
+                self.clone().ask_again(fanout(&sender, &chat, &id, ts), id).await;
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        }
+    }
+
+    /// Asks once for the chats that were pinned before version 1.1.12, which did not listen for them.
+    async fn load_pinned(self: Arc<Self>) {
+        let Some(client) = self.client().filter(|_| !self.store.knows_pinned().unwrap_or(true)) else { return };
+        // They arrive as the same events as any later change. When this fails, the next connection tries again.
+        match client.resync_app_state([WAPatchName::RegularLow], AppStateResyncMode::Snapshot).await {
+            Ok(report) if report.all_synced() => {
+                if let Err(e) = self.store.now_knows_pinned() {
+                    eprintln!("could not note that pinned chats are known: {e}");
+                }
+            }
+            Ok(_) => eprintln!("could not load pinned chats yet"),
+            Err(e) => eprintln!("could not load pinned chats: {e}"),
+        }
+    }
+
+    /// Moves a chat to the top of the list on all of this account's devices, or back.
+    pub fn pin_chat(self: &Arc<Self>, chat: &str, on: bool) -> Result<(), Error> {
+        /// WhatsApp's limit.
+        const MOST: i64 = 3;
+        let client = self.client().filter(|_| self.status() == Status::Online).ok_or("Not connected yet")?;
+        if on && self.store.count_pinned()? >= MOST {
+            return Err("You can pin up to 3 chats. Unpin one first.".into());
+        }
+        let before = self.store.pinned(chat)?;
+        let wire = before.as_ref().map_or_else(|| self.store.wire(chat), |(wire, _)| Ok(wire.clone()))?;
+        let jid: Jid = wire.parse()?;
+        self.store.pin_chat(&wire, if on { now().as_millis() as i64 } else { 0 })?;
+        self.changed();
+        let this = self.clone();
+        self.rt.spawn(async move {
+            let actions = client.chat_actions();
+            if let Err(e) = if on { actions.pin_chat(&jid).await } else { actions.unpin_chat(&jid).await } {
+                let _ = this.store.pin_chat(&wire, before.map_or(0, |(_, at)| at));
+                this.changed();
+                this.tell(format!("Could not {} the chat: {e}", if on { "pin" } else { "unpin" }));
+            }
+        });
         Ok(())
     }
 
@@ -1475,7 +1578,8 @@ impl Wa {
         if let Some(client) = self.client() {
             self.rt.block_on(async {
                 self.leave_call().await;
-                let _ = tokio::time::timeout(Duration::from_secs(5), client.shutdown()).await;
+                // Cutting this short loses the newest encryption state, and with it the session with the phone.
+                let _ = tokio::time::timeout(Duration::from_secs(20), client.shutdown()).await;
             });
         }
     }
@@ -1507,6 +1611,15 @@ impl Wa {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_message_is_asked_for_as_one_of_the_phone() {
+        let (own, own_lid, friend): (Jid, Jid, Jid) = ("1@s.whatsapp.net".parse().unwrap(), "9@lid".parse().unwrap(), "5@lid".parse().unwrap());
+        let node = fanout(&own_lid, &friend, "M", 7);
+        let info = whatsapp_rust::wacore::messages::parse_message_info(&node.as_node_ref(), &own, Some(&own_lid)).unwrap();
+        assert!(info.source.is_self_fanout());
+        assert_eq!((info.id.as_str(), info.timestamp.as_secs(), info.source.recipient.as_ref()), ("M", 7, Some(&friend)));
+    }
 
     #[test]
     fn a_pin_names_its_message_and_its_end() {

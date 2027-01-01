@@ -86,6 +86,7 @@ pub struct Chat {
     pub name: String,
     pub ts: i64,
     pub unread: i64,
+    pub pinned: bool,
     pub preview: String,
     /// Delivery status of the newest message, when it is ours.
     pub status: Option<i64>,
@@ -147,6 +148,7 @@ impl Tx<'_> {
         c.execute("UPDATE OR IGNORE messages SET chat=?2 WHERE chat=?1", [lid, pn])?;
         c.execute("DELETE FROM messages WHERE chat=?1", [lid])?;
         c.execute("UPDATE OR REPLACE pins SET chat=?2 WHERE chat=?1", [lid, pn])?;
+        c.execute("UPDATE OR REPLACE pinned SET jid=?2 WHERE jid=?1", [lid, pn])?;
         for column in ["chat", "sender"] {
             c.execute(&format!("UPDATE OR REPLACE reactions SET {column}=?2 WHERE {column}=?1"), [lid, pn])?;
         }
@@ -237,6 +239,12 @@ impl Tx<'_> {
     /// Received messages carry the server's time. With a clock that is behind, an answer would land above what it answers.
     pub fn time_to_send(&self, chat: &str, now: i64) -> Result<i64> {
         self.0.query_row("SELECT max(?2,coalesce(max(ts),0)) FROM messages WHERE chat=?1", params![canonical(&self.0, chat)?, now], |r| r.get(0))
+    }
+
+    /// What the phone says about a pinned chat while it hands over its history. Later changes are known better already.
+    pub fn was_pinned(&self, wire: &str, at: i64) -> Result<()> {
+        self.0.execute("INSERT OR IGNORE INTO pinned VALUES (?1,?2,?3)", params![canonical(&self.0, wire)?, wire, at])?;
+        Ok(())
     }
 
     /// Pins a message until this time, or takes the pin back when that is over. The latest change `at` counts.
@@ -358,6 +366,7 @@ impl Store {
              CREATE TABLE IF NOT EXISTS receipts(chat TEXT NOT NULL, id TEXT NOT NULL, person TEXT NOT NULL, delivered INTEGER NOT NULL,
                  read INTEGER NOT NULL, played INTEGER NOT NULL, PRIMARY KEY(chat,id,person)) WITHOUT ROWID;
              CREATE TABLE IF NOT EXISTS pins(chat TEXT NOT NULL, id TEXT NOT NULL, at INTEGER NOT NULL, until INTEGER NOT NULL, PRIMARY KEY(chat,id));
+             CREATE TABLE IF NOT EXISTS pinned(jid TEXT PRIMARY KEY, wire TEXT NOT NULL, at INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS mutes(jid TEXT PRIMARY KEY, until INTEGER NOT NULL);",
         )?;
         // Databases made before media support lack this column.
@@ -395,7 +404,7 @@ impl Store {
             let switched = old.as_deref() != Some(jid);
             if switched {
                 tx.0.execute_batch(
-                    "DELETE FROM chats; DELETE FROM messages; DELETE FROM names; DELETE FROM lids; DELETE FROM reactions; DELETE FROM receipts; DELETE FROM pins; DELETE FROM mutes; DELETE FROM account;",
+                    "DELETE FROM chats; DELETE FROM messages; DELETE FROM names; DELETE FROM lids; DELETE FROM reactions; DELETE FROM receipts; DELETE FROM pins; DELETE FROM pinned; DELETE FROM mutes; DELETE FROM account;",
                 )?;
                 tx.0.execute("INSERT INTO account VALUES (?1)", [jid])?;
             }
@@ -438,6 +447,17 @@ impl Store {
 
     pub fn canonical(&self, jid: &str) -> Result<String> {
         canonical(&self.db(), jid)
+    }
+
+    /// Messages to people that were sent on the phone since `after` and could not be read here: chat as the server calls it, sender, id and time.
+    pub fn waiting(&self, after: i64) -> Result<Vec<(String, String, String, i64)>> {
+        self.db()
+            .prepare(
+                "SELECT coalesce(c.wire,m.chat),m.sender,m.id,m.ts FROM messages m LEFT JOIN chats c ON c.jid=m.chat
+                 WHERE m.text=?1 AND m.from_me=1 AND m.sender<>'' AND m.ts>?2 AND m.chat NOT LIKE '%@g.us' AND m.chat<>?3 ORDER BY m.ts DESC",
+            )?
+            .query_map(params![WAITING, after, STATUS], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .collect()
     }
 
     /// Messages still pending when the app last closed never got an answer from the server.
@@ -602,6 +622,34 @@ impl Store {
         Ok(name.flatten().unwrap_or_else(|| fallback_name(jid)))
     }
 
+    /// Pins a chat since this time in milliseconds, or unpins it with 0. `wire` is how the account's devices call the chat.
+    pub fn pin_chat(&self, wire: &str, at: i64) -> Result<()> {
+        let db = self.db();
+        db.execute(
+            "INSERT INTO pinned VALUES (?1,?2,?3) ON CONFLICT(jid) DO UPDATE SET wire=excluded.wire, at=excluded.at",
+            params![canonical(&db, wire)?, wire, at],
+        )?;
+        Ok(())
+    }
+
+    /// The address a chat was pinned under, and since when. It can only be unpinned under the same one.
+    pub fn pinned(&self, chat: &str) -> Result<Option<(String, i64)>> {
+        self.db().query_row("SELECT wire,at FROM pinned WHERE jid=?1 AND at>0", [chat], |r| Ok((r.get(0)?, r.get(1)?))).optional()
+    }
+
+    pub fn count_pinned(&self) -> Result<i64> {
+        self.db().query_row("SELECT count(*) FROM pinned JOIN chats USING(jid) WHERE at>0", [], |r| r.get(0))
+    }
+
+    /// Whether the chats that were pinned before this app listened for that are here.
+    pub fn knows_pinned(&self) -> Result<bool> {
+        self.db().query_row("PRAGMA user_version", [], |r| Ok(r.get::<_, i64>(0)? >= 1))
+    }
+
+    pub fn now_knows_pinned(&self) -> Result<()> {
+        self.db().execute_batch("PRAGMA user_version=1")
+    }
+
     /// Mutes a chat until this time in milliseconds.
     pub fn mute(&self, jid: &str, until: i64) -> Result<()> {
         let db = self.db();
@@ -639,14 +687,14 @@ impl Store {
         let mut chats: Vec<Chat> = db
             .prepare(
                 "SELECT c.jid, coalesce(n.saved,c.name,n.push), c.ts, c.unread, coalesce(substr(m.text,1,120),''),
-                   iif(m.from_me AND m.status<9,m.status,NULL), iif(m.from_me,NULL,coalesce(s.saved,s.push))
-                 FROM chats c LEFT JOIN names n ON n.jid=c.jid
+                   iif(m.from_me AND m.status<9,m.status,NULL), iif(m.from_me,NULL,coalesce(s.saved,s.push)), coalesce(p.at,0)
+                 FROM chats c LEFT JOIN pinned p ON p.jid=c.jid LEFT JOIN names n ON n.jid=c.jid
                  LEFT JOIN messages m ON m.rowid=(SELECT rowid FROM messages WHERE chat=c.jid AND status<>11 ORDER BY ts DESC, rowid DESC LIMIT 1)
                  LEFT JOIN lids l ON l.lid=m.sender LEFT JOIN names s ON s.jid=coalesce(l.pn,m.sender)
                  UNION ALL
-                 SELECT n.jid, n.saved, 0, 0, '', NULL, NULL FROM names n
+                 SELECT n.jid, n.saved, 0, 0, '', NULL, NULL, 0 FROM names n
                  WHERE ?1<>'' AND n.saved IS NOT NULL AND n.jid NOT IN (SELECT jid FROM chats)
-                 ORDER BY 3 DESC, 2",
+                 ORDER BY 8 DESC, 3 DESC, 2",
             )?
             .query_map([search], |r| {
                 let jid: String = r.get(0)?;
@@ -656,6 +704,7 @@ impl Store {
                     name: r.get::<_, Option<String>>(1)?.unwrap_or_else(|| fallback_name(&jid)),
                     ts: r.get(2)?,
                     unread: r.get(3)?,
+                    pinned: r.get::<_, i64>(7)? > 0,
                     preview: match sender {
                         Some(sender) if is_group(&jid) => format!("{sender}: {text}"),
                         _ => text,
@@ -823,6 +872,46 @@ mod tests {
         assert_eq!(seen(), [(PN.into(), 5, 6, 9), ("2@s.whatsapp.net".into(), 0, 0, 0)]);
         s.write(|tx| tx.revoke(group, "m", Revoker::Me)).unwrap();
         assert_eq!(seen(), []);
+    }
+
+    #[test]
+    fn only_own_messages_from_the_phone_are_asked_for_again() {
+        let s = store();
+        s.write(|tx| {
+            tx.touch_chat(LID, None, 1, 0)?;
+            tx.link(LID, PN)?;
+            tx.add_message(PN, &msg("old", true, 1, WAITING))?;
+            tx.add_message(PN, &msg("lost", true, 5, WAITING))?;
+            tx.add_message(PN, &msg("fine", true, 6, "hi"))?;
+            tx.add_message(PN, &msg("theirs", false, 7, WAITING))?;
+            tx.add_message("1@g.us", &msg("group", true, 8, WAITING))
+        })
+        .unwrap();
+        assert_eq!(s.waiting(1).unwrap(), [(LID.into(), LID.into(), "lost".into(), 5)]);
+    }
+
+    #[test]
+    fn pinned_chats_come_first_and_follow_a_person() {
+        let s = store();
+        s.pin_chat(LID, 5).unwrap();
+        s.write(|tx| {
+            tx.touch_chat(LID, None, 1, 0)?;
+            tx.touch_chat("1@g.us", None, 2, 0)?;
+            tx.touch_chat("2@g.us", None, 3, 0)?;
+            tx.was_pinned("1@g.us", 6)?;
+            tx.link(LID, PN)?;
+            tx.was_pinned(PN, 9)
+        })
+        .unwrap();
+        let listed = || s.chats("").unwrap().into_iter().map(|c| (c.jid, c.pinned)).collect::<Vec<_>>();
+        assert_eq!(listed(), [("1@g.us".into(), true), (PN.into(), true), ("2@g.us".into(), false)]);
+        assert_eq!((s.pinned(PN).unwrap(), s.count_pinned().unwrap()), (Some((LID.into(), 5)), 2));
+        s.pin_chat(LID, 0).unwrap();
+        assert_eq!(listed()[2], (PN.into(), false));
+        assert!(s.pinned(PN).unwrap().is_none());
+        assert!(!s.knows_pinned().unwrap());
+        s.now_knows_pinned().unwrap();
+        assert!(s.knows_pinned().unwrap());
     }
 
     #[test]

@@ -10,7 +10,7 @@ MessageRS is unofficial and not affiliated with WhatsApp or Meta. WhatsApp may r
 - Replies, reactions, editing, forwarding, deleting, typing indicators and every emoji
 - Photos, videos and voice notes, with trimming and HD or SD sending
 - Voice and video calls, one-to-one and in groups
-- Pinned messages, for a day, a week or a month
+- Pinned chats, and pinned messages for a day, a week or a month
 - Message info: who got, read and played what you sent, and when
 - Statuses: watch, like, answer and post them
 - Profiles of people and groups, with editing

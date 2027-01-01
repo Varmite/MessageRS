@@ -22,9 +22,9 @@ use whatsapp_rust::wacore::iq::contacts::ProfilePictureLookup;
 use whatsapp_rust::wacore::net::HttpRequest;
 use whatsapp_rust::wacore::proto_helpers::build_quote_context;
 use whatsapp_rust::waproto::codec;
-use whatsapp_rust::waproto::whatsapp::message::protocol_message;
+use whatsapp_rust::waproto::whatsapp::message::{pin_in_chat_message, protocol_message};
 use whatsapp_rust::{InboundDurabilityHook, ProfilePictureRequest, ProfilePictureTarget, ProfilePictureType};
-use whatsapp_rust::{MessageRef, RevokeType, StatusSendOptions};
+use whatsapp_rust::{MessageRef, PinDuration, RevokeType, StatusSendOptions};
 
 #[derive(Clone, PartialEq)]
 pub enum Status {
@@ -252,6 +252,24 @@ fn apply_edit(tx: &store::Tx, chat: &str, id: &str, by: Revoker, at: i64, edited
     })
 }
 
+/// The id of the message that this one pins or unpins, and until when, in seconds.
+fn pin_of(message: &wa::Message, at: i64) -> Option<(&str, i64)> {
+    let base = message.get_base_message();
+    let pin = base.pin_in_chat_message.as_option()?;
+    let context = base.message_context_info.as_option().or(message.message_context_info.as_option());
+    let on = pin.r#type == Some(pin_in_chat_message::Type::PIN_FOR_ALL);
+    let until = if on { pin_end(at, context.and_then(|c| c.message_add_on_duration_in_secs)) } else { 0 };
+    Some((pin.key.as_option()?.id.as_deref()?, until))
+}
+
+/// When a pin ends. WhatsApp's usual time is a week, and 0 means never.
+fn pin_end(at: i64, seconds: Option<u32>) -> i64 {
+    match seconds.unwrap_or(7 * 24 * 3600) {
+        0 => i64::MAX,
+        seconds => at + i64::from(seconds),
+    }
+}
+
 /// Stores a message, or carries out what it does to an earlier one. Returns whether it is new.
 fn receive(tx: &store::Tx, info: &MessageInfo, message: &wa::Message) -> rusqlite::Result<bool> {
     let status = info.source.chat.to_non_ad_string() == STATUS;
@@ -268,6 +286,10 @@ fn receive(tx: &store::Tx, info: &MessageInfo, message: &wa::Message) -> rusqlit
         let id = reaction.key.as_option().and_then(|k| k.id.as_deref()).unwrap_or_default();
         let ts = reaction.sender_timestamp_ms.unwrap_or(info.timestamp.as_secs() * 1000);
         return tx.react(&chat, id, if src.is_from_me { "" } else { &sender }, reaction.text.as_deref().unwrap_or_default(), ts).map(|()| false);
+    }
+    let ts = info.timestamp.as_secs();
+    if let Some((id, until)) = pin_of(message, ts).filter(|_| !status) {
+        return tx.pin(&chat, id, ts, until).map(|()| false);
     }
     if let Some((id, edited, at)) = edit_of(message) {
         let by = if src.is_from_me { Revoker::Me } else { Revoker::Person(&sender) };
@@ -337,6 +359,17 @@ fn history(store: &Store, sync: &whatsapp_rust::types::events::LazyHistorySync) 
             // The phone lists the newest message first.
             for info in conv.messages.iter().rev().filter_map(|m| m.message.as_option()) {
                 let (Some(key), Some(message)) = (info.key.as_option(), info.message.as_option()) else { continue };
+                let ts = info.message_timestamp.unwrap_or(0) as i64;
+                if let Some((id, until)) = pin_of(message, ts) {
+                    tx.pin(&conv.id, id, ts, until)?;
+                }
+                if let (Some(pin), Some(id)) = (info.pin_in_chat.as_option(), &key.id)
+                    && pin.r#type.is_some_and(|t| t as i32 == 1)
+                {
+                    let at = pin.sender_timestamp_ms.map_or(ts, |ms| ms / 1000);
+                    let seconds = pin.message_add_on_context_info.as_option().and_then(|c| c.message_add_on_duration_in_secs);
+                    tx.pin(&conv.id, id, at, pin_end(at, seconds))?;
+                }
                 // The phone hands over edited messages as their last edit.
                 let edit = edit_of(message);
                 let message = edit.map_or(message, |(_, new, _)| new);
@@ -347,7 +380,6 @@ fn history(store: &Store, sync: &whatsapp_rust::types::events::LazyHistorySync) 
                 if let (false, Some(name)) = (from_me, &info.push_name) {
                     tx.push_name(sender, name)?;
                 }
-                let ts = info.message_timestamp.unwrap_or(0) as i64;
                 last = last.max(ts);
                 let msg = Msg {
                     id,
@@ -816,6 +848,32 @@ impl Wa {
             };
             if let Err(e) = done.await {
                 this.tell(format!("Could not edit the message: {e}"));
+            }
+            this.changed();
+        });
+        Ok(())
+    }
+
+    /// Pins a message for everyone in the chat for 1, 7 or 30 days, or unpins it with 0.
+    pub fn pin(self: &Arc<Self>, chat: &str, m: &Msg, days: i64) -> Result<(), Error> {
+        let client = self.client().filter(|_| self.status() == Status::Online).ok_or("Not connected yet")?;
+        let (this, chat, m) = (self.clone(), chat.to_owned(), m.clone());
+        self.rt.spawn(async move {
+            let done = async {
+                let (jid, author): (Jid, Jid) = (chat.parse()?, this.author(&client, &chat, &m)?);
+                let target = MessageRef::new(&jid, m.id.parse()?, Some(&author), m.from_me)?;
+                match days {
+                    0 => client.unpin_message(&target).await?,
+                    1 => client.pin_message(&target, PinDuration::Hours24).await?,
+                    7 => client.pin_message(&target, PinDuration::Days7).await?,
+                    _ => client.pin_message(&target, PinDuration::Days30).await?,
+                };
+                let at = now().as_secs() as i64;
+                this.store.write(|tx| tx.pin(&chat, &m.id, at, if days == 0 { 0 } else { at + days * 24 * 3600 }))?;
+                Ok::<_, Error>(())
+            };
+            if let Err(e) = done.await {
+                this.tell(format!("Could not {} the message: {e}", if days == 0 { "unpin" } else { "pin" }));
             }
             this.changed();
         });
@@ -1449,6 +1507,32 @@ impl Wa {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pin_names_its_message_and_its_end() {
+        let pin = |kind, seconds| {
+            let (mut message, mut pin) = (wa::Message::default(), a_pin());
+            pin.r#type = Some(kind);
+            message.pin_in_chat_message = Some(pin).into();
+            let mut context = wa::MessageContextInfo::default();
+            context.message_add_on_duration_in_secs = seconds;
+            message.message_context_info = Some(context).into();
+            assert_eq!(describe(&message), None, "a pin is no message of its own");
+            pin_of(&message, 100).map(|(id, until)| (id.to_owned(), until))
+        };
+        use pin_in_chat_message::Type;
+        assert_eq!(pin(Type::PIN_FOR_ALL, Some(60)), Some(("M".into(), 160)));
+        assert_eq!(pin(Type::PIN_FOR_ALL, Some(0)), Some(("M".into(), i64::MAX)));
+        assert_eq!(pin(Type::UNPIN_FOR_ALL, Some(0)), Some(("M".into(), 0)));
+        assert_eq!(pin_of(&wa::Message::text("hi"), 100), None);
+    }
+
+    fn a_pin() -> wa::message::PinInChatMessage {
+        let (mut pin, mut key) = (wa::message::PinInChatMessage::default(), wa::MessageKey::default());
+        key.id = Some("M".into());
+        pin.key = Some(key).into();
+        pin
+    }
 
     #[test]
     fn describes_content_and_skips_protocol_traffic() {

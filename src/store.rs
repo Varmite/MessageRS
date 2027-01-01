@@ -50,6 +50,14 @@ pub struct Reaction {
     pub from_me: bool,
 }
 
+/// A pinned message, as far as the bar above a chat shows it.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Pin {
+    pub id: String,
+    pub by: String,
+    pub text: String,
+}
+
 /// What one person did with a message of this account. The times are 0 until it happened.
 #[derive(Clone, PartialEq, Debug)]
 pub struct Receipt {
@@ -138,6 +146,7 @@ impl Tx<'_> {
         }
         c.execute("UPDATE OR IGNORE messages SET chat=?2 WHERE chat=?1", [lid, pn])?;
         c.execute("DELETE FROM messages WHERE chat=?1", [lid])?;
+        c.execute("UPDATE OR REPLACE pins SET chat=?2 WHERE chat=?1", [lid, pn])?;
         for column in ["chat", "sender"] {
             c.execute(&format!("UPDATE OR REPLACE reactions SET {column}=?2 WHERE {column}=?1"), [lid, pn])?;
         }
@@ -228,6 +237,15 @@ impl Tx<'_> {
     /// Received messages carry the server's time. With a clock that is behind, an answer would land above what it answers.
     pub fn time_to_send(&self, chat: &str, now: i64) -> Result<i64> {
         self.0.query_row("SELECT max(?2,coalesce(max(ts),0)) FROM messages WHERE chat=?1", params![canonical(&self.0, chat)?, now], |r| r.get(0))
+    }
+
+    /// Pins a message until this time, or takes the pin back when that is over. The latest change `at` counts.
+    pub fn pin(&self, chat: &str, id: &str, at: i64, until: i64) -> Result<()> {
+        self.0.execute(
+            "INSERT INTO pins VALUES (?1,?2,?3,?4) ON CONFLICT(chat,id) DO UPDATE SET at=excluded.at, until=excluded.until WHERE excluded.at>=at",
+            params![canonical(&self.0, chat)?, id, at, until],
+        )?;
+        Ok(())
     }
 
     /// `sender` is empty for this account. An empty emoji takes the reaction back.
@@ -339,6 +357,7 @@ impl Store {
                  ts INTEGER NOT NULL, PRIMARY KEY(chat,id,sender));
              CREATE TABLE IF NOT EXISTS receipts(chat TEXT NOT NULL, id TEXT NOT NULL, person TEXT NOT NULL, delivered INTEGER NOT NULL,
                  read INTEGER NOT NULL, played INTEGER NOT NULL, PRIMARY KEY(chat,id,person)) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS pins(chat TEXT NOT NULL, id TEXT NOT NULL, at INTEGER NOT NULL, until INTEGER NOT NULL, PRIMARY KEY(chat,id));
              CREATE TABLE IF NOT EXISTS mutes(jid TEXT PRIMARY KEY, until INTEGER NOT NULL);",
         )?;
         // Databases made before media support lack this column.
@@ -376,7 +395,7 @@ impl Store {
             let switched = old.as_deref() != Some(jid);
             if switched {
                 tx.0.execute_batch(
-                    "DELETE FROM chats; DELETE FROM messages; DELETE FROM names; DELETE FROM lids; DELETE FROM reactions; DELETE FROM receipts; DELETE FROM mutes; DELETE FROM account;",
+                    "DELETE FROM chats; DELETE FROM messages; DELETE FROM names; DELETE FROM lids; DELETE FROM reactions; DELETE FROM receipts; DELETE FROM pins; DELETE FROM mutes; DELETE FROM account;",
                 )?;
                 tx.0.execute("INSERT INTO account VALUES (?1)", [jid])?;
             }
@@ -472,6 +491,21 @@ impl Store {
     pub fn set_media(&self, chat: &str, id: &str, media: &[u8]) -> Result<()> {
         self.db().execute("UPDATE messages SET media=?3 WHERE chat=?1 AND id=?2", params![chat, id, media])?;
         Ok(())
+    }
+
+    /// What is pinned in a chat at the time `now`, newest first. Every pin after the third takes the place of the oldest.
+    pub fn pins(&self, chat: &str, now: i64) -> Result<Vec<Pin>> {
+        self.db()
+            .prepare(
+                "SELECT m.id, m.from_me, coalesce(n.saved,n.push), coalesce(l.pn,m.sender), m.text
+                 FROM pins p JOIN messages m ON m.chat=p.chat AND m.id=p.id LEFT JOIN lids l ON l.lid=m.sender LEFT JOIN names n ON n.jid=coalesce(l.pn,m.sender)
+                 WHERE p.chat=?1 AND p.until>?2 AND m.status<9 ORDER BY p.at DESC, p.rowid DESC LIMIT 3",
+            )?
+            .query_map(params![chat, now], |r| {
+                let (own, name, sender): (bool, Option<String>, String) = (r.get(1)?, r.get(2)?, r.get(3)?);
+                Ok(Pin { id: r.get(0)?, by: if own { "You".into() } else { name.unwrap_or_else(|| fallback_name(&sender)) }, text: r.get(4)? })
+            })?
+            .collect()
     }
 
     /// Notes that `person` got, read or played these messages at the time `at`.
@@ -789,6 +823,24 @@ mod tests {
         assert_eq!(seen(), [(PN.into(), 5, 6, 9), ("2@s.whatsapp.net".into(), 0, 0, 0)]);
         s.write(|tx| tx.revoke(group, "m", Revoker::Me)).unwrap();
         assert_eq!(seen(), []);
+    }
+
+    #[test]
+    fn pins_end_and_only_the_newest_three_stay() {
+        let s = store();
+        let pinned = |now| s.pins(PN, now).unwrap().into_iter().map(|p| p.id).collect::<Vec<_>>();
+        s.write(|tx| {
+            for (at, id) in ["a", "b", "c", "d"].into_iter().enumerate() {
+                tx.add_message(LID, &msg(id, false, 1, "hi"))?;
+                tx.pin(LID, id, at as i64, if id == "c" { 50 } else { 100 })?;
+            }
+            tx.link(LID, PN)
+        })
+        .unwrap();
+        assert_eq!(pinned(10), ["d", "c", "b"]);
+        assert_eq!(pinned(50), ["d", "b", "a"]);
+        s.write(|tx| tx.pin(PN, "d", 9, 0).and_then(|()| tx.pin(PN, "d", 3, 100)).and_then(|()| tx.revoke(PN, "b", Revoker::Person(PN)))).unwrap();
+        assert_eq!(pinned(10), ["c", "a"], "a late copy of the pin or a deleted message must not show");
     }
 
     #[test]

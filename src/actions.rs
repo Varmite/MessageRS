@@ -34,6 +34,8 @@ pub enum Dialog {
         id: String,
         people: Vec<Receipt>,
     },
+    /// Asks for how long.
+    Pin(String),
     Delete(Vec<String>),
     DeleteStatus(String),
     Forward {
@@ -95,7 +97,8 @@ impl App {
         let (id, m) = (menu.id.clone(), &row.msg);
         let (mut open, mut done, mut more) = (true, false, menu.emoji);
         let mut emoji = None;
-        let (mut answer, mut edit, mut info, mut dialog, mut save, mut select) = (false, false, false, None, false, false);
+        let (mut answer, mut edit, mut info, mut pin, mut dialog, mut save, mut select) = (false, false, false, false, None, false, false);
+        let pinned = self.pins.0.iter().any(|p| p.id == id);
         egui::Popup::new(egui::Id::unique("message menu"), ui.ctx().clone(), menu.at, ui.layer_id())
             .kind(egui::PopupKind::Menu)
             .open_bool(&mut open)
@@ -130,6 +133,7 @@ impl App {
                     if item(ui, icons::ARROW_BEND_UP_RIGHT, "Forward") {
                         dialog = Some(false);
                     }
+                    pin = item(ui, if pinned { icons::PUSH_PIN_SLASH } else { icons::PUSH_PIN }, if pinned { "Unpin" } else { "Pin" });
                 }
                 let words = row.media.as_ref().map_or(&m.text, |media| &media.caption);
                 if m.status < store::CALL && !words.is_empty() && item(ui, icons::COPY, "Copy text") {
@@ -151,10 +155,15 @@ impl App {
         }
         if edit {
             let draft = self.drafts.insert(jid.to_owned(), words).unwrap_or_default();
-            self.editing = Some((m, draft));
+            self.editing = Some((m.clone(), draft));
         }
         if info {
             self.start_info(jid, &id);
+        }
+        if pin && pinned {
+            self.error = self.wa.pin(jid, &m, 0).err().map(|e| e.to_string());
+        } else if pin {
+            self.dialog = Some(Dialog::Pin(id.clone()));
         }
         if save {
             self.save(vec![id.clone()]);
@@ -170,7 +179,7 @@ impl App {
             Some(false) => self.start_forward(vec![id]),
             None => {}
         }
-        if !open || done || answer || edit || info || save || select || emoji.is_some() || dialog.is_some() {
+        if !open || done || answer || edit || info || pin || save || select || emoji.is_some() || dialog.is_some() {
             self.menu = None;
         } else if let Some(menu) = &mut self.menu {
             menu.emoji = more;
@@ -326,6 +335,29 @@ impl App {
             Dialog::Settings(page) => close = self.settings_page(ui, page, &mut next),
             Dialog::Profile(jid) => (close, act) = self.profile_page(ui, jid),
             Dialog::Info { id, people } => (close, act) = self.info_page(ui, &jid, id, people),
+            Dialog::Pin(id) => {
+                ui.set_width(330.0);
+                ui.label(RichText::new("Pin this message").font(bold(18.0)));
+                ui.add_space(6.0);
+                let full = self.pins.0.len() == 3;
+                let note = if full {
+                    "Everyone in the chat sees it at the top. It takes the place of the oldest of the three pinned messages."
+                } else {
+                    "Everyone in the chat sees it at the top. How long should it stay there?"
+                };
+                ui.label(RichText::new(note).color(c().muted));
+                ui.add_space(16.0);
+                let wide = vec2(ui.available_width(), 38.0);
+                ui.vertical_centered(|ui| {
+                    for (days, label) in [(1, "24 hours"), (7, "7 days"), (30, "30 days")] {
+                        if ui.add(egui::Button::new(label).min_size(wide)).clicked() {
+                            result = self.msgs(std::slice::from_ref(id)).first().map(|m| self.wa.pin(&jid, m, days)).or(Some(Ok(())));
+                        }
+                    }
+                    ui.add_space(8.0);
+                    close = ui.add(egui::Button::new("Cancel").frame_when_inactive(false).min_size(wide)).clicked();
+                });
+            }
             Dialog::DeleteStatus(id) => close = self.delete_status_dialog(ui, id),
             Dialog::Delete(ids) => {
                 let msgs = self.msgs(ids);

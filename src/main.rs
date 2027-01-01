@@ -72,6 +72,8 @@ struct App {
     /// Scrolls to this message in the next frame.
     go_to: Option<String>,
     /// The message the next one will answer.
+    /// What is pinned in the open chat, and which of it the bar shows.
+    pins: (Vec<store::Pin>, usize),
     answering: Option<Msg>,
     /// The message being edited, and the draft that waits meanwhile.
     editing: Option<(Msg, String)>,
@@ -184,6 +186,7 @@ impl App {
             limit: PAGE,
             heights: Default::default(),
             go_to: None,
+            pins: (vec![], 0),
             answering: None,
             editing: None,
             selected: vec![],
@@ -259,6 +262,10 @@ impl App {
             Some(open) => self.store.messages(open, self.limit, self.find.as_deref().unwrap_or_default().trim())?,
             None => vec![],
         };
+        self.pins.0 = match &self.open {
+            Some(open) => self.store.pins(open, Timestamp::now().as_second())?,
+            None => vec![],
+        };
         self.rows = match &self.open {
             Some(open) => msgs.into_iter().map(|m| self.wa.row(open, m)).collect(),
             None => vec![],
@@ -285,6 +292,7 @@ impl App {
         self.find = None;
         self.error = None;
         self.answering = None;
+        self.pins.1 = 0;
         self.selected.clear();
         self.menu = None;
         self.dialog = None;
@@ -547,6 +555,14 @@ impl App {
                 if profile {
                     self.view_profile(jid);
                 }
+                if let Some(pin) = self.pins.0.get(self.pins.1).or(self.pins.0.first()).cloned() {
+                    ui.add_space(8.0);
+                    let at = self.pins.0.iter().position(|p| *p == pin).unwrap_or(0);
+                    if pin_bar(ui, &pin, at, self.pins.0.len()) {
+                        self.show_message(jid, pin.id, "The pinned message is not on this computer.");
+                        self.pins.1 = (at + 1) % self.pins.0.len();
+                    }
+                }
                 if let Some(find) = &mut self.find {
                     ui.add_space(10.0);
                     let edit =
@@ -643,6 +659,18 @@ impl App {
             self.messages(ui, jid);
         });
         self.message_menu(ui, jid);
+    }
+
+    /// Scrolls to a message, which can be further back than what is loaded.
+    fn show_message(&mut self, jid: &str, id: String, missing: &str) {
+        match self.store.depth(jid, &id) {
+            Ok(Some(back)) => {
+                self.limit = self.limit.max(back + 20);
+                self.seen = 0;
+                self.go_to = Some(id);
+            }
+            _ => self.error = Some(missing.into()),
+        }
     }
 
     /// Puts back the draft that an edit took the place of.
@@ -780,14 +808,7 @@ impl App {
                 Some(at) => drop(self.selected.remove(at)),
                 None => self.selected.push(id),
             },
-            Click::Quote(id) => match self.store.depth(jid, &id) {
-                Ok(Some(back)) => {
-                    self.limit = self.limit.max(back + 20);
-                    self.seen = 0;
-                    self.go_to = Some(id);
-                }
-                _ => self.error = Some("The message this answers is not on this computer.".into()),
-            },
+            Click::Quote(id) => self.show_message(jid, id, "The message this answers is not on this computer."),
             Click::Open => self.open_media(ui.ctx(), i),
             Click::Seek(part) => {
                 self.open_media(ui.ctx(), i);
@@ -1240,6 +1261,25 @@ fn cover(ui: &egui::Ui, texture: &egui::TextureHandle, rect: egui::Rect, corner:
 }
 
 /// The message being answered, above the text box. Returns whether to answer nothing after all.
+/// The pinned message above a chat. Returns whether to go there.
+fn pin_bar(ui: &mut egui::Ui, pin: &store::Pin, at: usize, count: usize) -> bool {
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::click());
+    let title = if count > 1 { format!("Pinned message {} of {count}", at + 1) } else { "Pinned message".into() };
+    let text = format!("{}: {}", pin.by, pin.text.replace('\n', " "));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{title}. {text}")));
+    ui.painter().rect_filled(rect, 10.0, if response.hovered() { c().hovered } else { c().raised });
+    if response.has_focus() {
+        ui.painter().rect_stroke(rect, 10.0, egui::Stroke::new(1.5, c().accent), egui::StrokeKind::Inside);
+    }
+    ui.painter().text(pos2(rect.left() + 20.0, rect.center().y), Align2::CENTER_CENTER, icons::PUSH_PIN, FontId::proportional(17.0), c().muted);
+    let words = egui::Rect::from_min_max(rect.min + vec2(40.0, 5.0), rect.max - vec2(12.0, 5.0));
+    let mut words = ui.new_child(egui::UiBuilder::new().max_rect(words).layout(Layout::top_down(Align::Min)));
+    words.spacing_mut().item_spacing.y = 2.0;
+    words.add(egui::Label::new(RichText::new(title).font(bold(12.5)).color(c().accent)).selectable(false));
+    words.add(egui::Label::new(RichText::new(text).size(13.0).color(c().muted)).truncate().selectable(false));
+    response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+}
+
 fn answer_strip(ui: &mut egui::Ui, m: &Msg, title: &str, cancel: &str) -> bool {
     let mut stop = false;
     egui::Frame::new().fill(c().raised).corner_radius(10).inner_margin(Margin { left: 14, right: 8, top: 7, bottom: 7 }).show(ui, |ui| {

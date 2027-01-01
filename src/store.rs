@@ -184,7 +184,45 @@ impl Tx<'_> {
              ON CONFLICT(chat,id) DO UPDATE SET text=excluded.text, media=excluded.media WHERE text=?8 AND excluded.text<>?8",
             params![canonical(&self.0, wire)?, m.id, m.sender, m.from_me, m.ts, m.text, m.status, WAITING, m.media],
         )?;
+        if m.from_me {
+            // After a reconnect, receipts can come before the message that was sent on the phone.
+            self.settle(&canonical(&self.0, wire)?, &m.id)?;
+        }
         Ok(n > 0)
+    }
+
+    /// Brings the ticks of an own message in line with what is known about the people it went to.
+    fn settle(&self, chat: &str, id: &str) -> Result<()> {
+        let c = &self.0;
+        // The row without a person says that everyone else has one.
+        let (all, people, got, read): (bool, i64, i64, i64) = c.query_row(
+            "SELECT count(*)>count(nullif(person,'')), count(nullif(person,'')), coalesce(sum(delivered+read+played>0),0), coalesce(sum(read+played>0),0)
+             FROM receipts WHERE chat=?1 AND id=?2",
+            [chat, id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+        if is_group(chat) && all && people > 0 {
+            let status = if read == people {
+                READ
+            } else if got == people {
+                DELIVERED
+            } else {
+                SENT
+            };
+            c.execute("UPDATE messages SET status=?3 WHERE chat=?1 AND id=?2 AND from_me=1 AND status BETWEEN 1 AND 3", params![chat, id, status])?;
+        } else if got > 0 {
+            // Without knowing everyone in a group, nobody can say that all have read it.
+            let status = if read > 0 && !is_group(chat) { READ } else { DELIVERED };
+            c.execute("UPDATE messages SET status=?3 WHERE chat=?1 AND id=?2 AND from_me=1 AND status<?3", params![chat, id, status])?;
+            if status == READ && chat != STATUS {
+                // Whoever reads a message in a chat has seen those above it.
+                c.execute(
+                    "UPDATE messages SET status=3 WHERE chat=?1 AND from_me=1 AND status IN (1,2) AND ts<=(SELECT ts FROM messages WHERE chat=?1 AND id=?2)",
+                    [chat, id],
+                )?;
+            }
+        }
+        Ok(())
     }
 
     /// Received messages carry the server's time. With a clock that is behind, an answer would land above what it answers.
@@ -311,6 +349,11 @@ impl Store {
         if c.prepare("SELECT edited FROM messages").is_err() {
             c.execute_batch("ALTER TABLE messages ADD COLUMN edited INTEGER NOT NULL DEFAULT 0")?;
         }
+        // Versions before 1.1.10 lost receipts. Whoever read a later message in a chat has seen those above it.
+        c.execute_batch(
+            "UPDATE messages AS m SET status=3 WHERE from_me=1 AND status IN (1,2) AND (chat LIKE '%@s.whatsapp.net' OR chat LIKE '%@lid')
+             AND ts<=(SELECT max(ts) FROM messages n WHERE n.chat=m.chat AND n.from_me=1 AND n.status=3)",
+        )?;
         Ok(Self(Mutex::new(c)))
     }
 
@@ -432,24 +475,27 @@ impl Store {
     }
 
     /// Notes that `person` got, read or played these messages at the time `at`.
-    // shortcut: in groups the first member's receipt sets the ticks, count the rows of everyone for "read by all".
     pub fn receipt(&self, chat: &str, person: &str, ids: &[String], status: i64, at: i64) -> Result<()> {
         let chat = canonical(&self.db(), chat)?;
         let when = |what| if status == what { at } else { 0 };
         self.write(|tx| {
             let person = canonical(&tx.0, person)?;
             let mut add = tx.0.prepare(&format!("INSERT INTO receipts VALUES (?1,?2,?3,?4,?5,?6) {FIRST_TIMES}"))?;
-            ids.iter().try_for_each(|id| add.execute(params![chat, id, person, when(DELIVERED), when(READ), when(PLAYED)]).map(drop))
-        })?;
-        ids.iter().try_for_each(|id| self.set_status(&chat, id, status.min(READ)))
+            ids.iter().try_for_each(|id| {
+                add.execute(params![chat, id, person, when(DELIVERED), when(READ), when(PLAYED)])?;
+                tx.settle(&chat, id)
+            })
+        })
     }
 
-    /// Notes who a message went to, before anything is heard from them.
+    /// Notes everyone a message went to. Receipts of some may be here already.
     pub fn sent_to(&self, chat: &str, id: &str, people: &[String]) -> Result<()> {
         self.write(|tx| {
             let chat = canonical(&tx.0, chat)?;
             let mut add = tx.0.prepare("INSERT OR IGNORE INTO receipts VALUES (?1,?2,?3,0,0,0)")?;
-            people.iter().try_for_each(|person| add.execute(params![chat, id, canonical(&tx.0, person)?]).map(drop))
+            people.iter().try_for_each(|person| add.execute(params![chat, id, canonical(&tx.0, person)?]).map(drop))?;
+            add.execute(params![chat, id, ""])?;
+            tx.settle(&chat, id)
         })
     }
 
@@ -458,7 +504,7 @@ impl Store {
         self.db()
             .prepare(
                 "SELECT r.person,coalesce(n.saved,n.push),r.delivered,r.read,r.played FROM receipts r LEFT JOIN names n ON n.jid=r.person
-                 WHERE r.chat=?1 AND r.id=?2 ORDER BY max(r.delivered,r.read,r.played) DESC, lower(coalesce(n.saved,n.push,r.person))",
+                 WHERE r.chat=?1 AND r.id=?2 AND r.person<>'' ORDER BY max(r.delivered,r.read,r.played) DESC, lower(coalesce(n.saved,n.push,r.person))",
             )?
             .query_map([chat, id], |r| {
                 let jid: String = r.get(0)?;
@@ -495,6 +541,13 @@ impl Store {
             .collect::<Result<_>>()?;
         db.execute("UPDATE chats SET unread=0 WHERE jid=?1", [chat])?;
         Ok(Some(Unread { wire, ids }))
+    }
+
+    /// Makes messages unread again whose receipts could not be sent.
+    pub fn untake(&self, chat: &str, count: usize) -> Result<()> {
+        let db = self.db();
+        db.execute("UPDATE chats SET unread=unread+?2 WHERE jid=?1", params![canonical(&db, chat)?, count as i64])?;
+        Ok(())
     }
 
     /// How a person is called: as saved, else as they call themselves, else by number.
@@ -734,9 +787,40 @@ mod tests {
         s.receipt(group, LID, &ids, PLAYED, 9).unwrap();
         let seen = || -> Vec<_> { s.receipts(group, "m").unwrap().into_iter().map(|r| (r.jid, r.delivered, r.read, r.played)).collect() };
         assert_eq!(seen(), [(PN.into(), 5, 6, 9), ("2@s.whatsapp.net".into(), 0, 0, 0)]);
-        assert_eq!(s.messages(group, 1, "").unwrap()[0].status, READ);
         s.write(|tx| tx.revoke(group, "m", Revoker::Me)).unwrap();
         assert_eq!(seen(), []);
+    }
+
+    #[test]
+    fn a_group_message_is_read_once_everyone_read_it() {
+        let (s, group, ids, bo) = (store(), "1@g.us", ["m".to_string()], "2@s.whatsapp.net");
+        let status = || s.messages(group, 1, "").unwrap()[0].status;
+        s.write(|tx| tx.add_message(group, &msg("m", true, 1, "hi"))).unwrap();
+        s.set_status(group, "m", SENT).unwrap();
+        s.receipt(group, PN, &ids, READ, 5).unwrap();
+        assert_eq!(status(), DELIVERED, "others may not have read it");
+        s.sent_to(group, "m", &[PN.into(), bo.into()]).unwrap();
+        assert_eq!(status(), SENT, "one person does not have it yet");
+        s.receipt(group, bo, &ids, DELIVERED, 6).unwrap();
+        assert_eq!(status(), DELIVERED);
+        s.receipt(group, bo, &ids, READ, 7).unwrap();
+        assert_eq!(status(), READ);
+        assert_eq!(s.receipts(group, "m").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_receipt_counts_before_its_message_and_for_those_above() {
+        let s = store();
+        let sent = |id, ts| Msg { status: SENT, ..msg(id, true, ts, "hi") };
+        s.receipt(PN, PN, &["b".into()], READ, 9).unwrap();
+        s.write(|tx| {
+            tx.add_message(PN, &sent("a", 1))?;
+            tx.add_message(PN, &sent("b", 2))?;
+            tx.add_message(PN, &sent("c", 3))
+        })
+        .unwrap();
+        let seen: Vec<_> = s.messages(PN, 9, "").unwrap().into_iter().map(|m| m.status).collect();
+        assert_eq!(seen, [READ, READ, SENT]);
     }
 
     #[test]

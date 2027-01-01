@@ -1383,6 +1383,7 @@ impl Wa {
         notify::hide(chat);
         self.changed();
         let jid: Jid = unread.wire.parse()?;
+        let (this, chat, count) = (self.clone(), chat.to_owned(), unread.ids.len());
         let mut by_sender: HashMap<String, Vec<String>> = HashMap::new();
         for (sender, id) in unread.ids {
             by_sender.entry(sender).or_default().push(id);
@@ -1393,6 +1394,12 @@ impl Wa {
                 let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
                 if let Err(e) = client.mark_as_read(&jid, sender.as_ref(), &ids).await {
                     eprintln!("could not send read receipts: {e}");
+                    // Unread again, so that they are sent when the chat is next looked at. The wait keeps this from going in circles.
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    if let Err(e) = this.store.untake(&chat, count) {
+                        eprintln!("could not mark a chat as unread: {e}");
+                    }
+                    return this.changed();
                 }
             }
         });
